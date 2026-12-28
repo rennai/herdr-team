@@ -1,8 +1,8 @@
 # herdr-swarm-kit
 
-基于 herdr-core（`hc`）共用看板的多工具软件开发团队模板。当前支持 **Codex**、**Antigravity（`agy`）** 和 **Pi**（第三方聚合开源大模型），适用于网站、移动应用、后端服务、桌面软件、自动化和基础设施任务。角色按工作职责组织，不绑定固定技术栈。
+基于 herdr-core（`hc`）共用看板的多工具软件开发团队模板。当前支持 **Antigravity（`agy`）**、**Pi**（第三方聚合免费开源大模型）和 **Codex**（按需兜底），适用于网站、移动应用、后端服务、桌面软件、自动化和基础设施任务。角色按工作职责组织，不绑定固定技术栈。
 
-> **说明**：移除了 Claude Code（无订阅），改用 Codex（`gpt-6.2-sol`）+ Pi（如 `glm-5.4`、`kimi-k3.1-pro`、`qwen4-max`、`deepseek-v4.1-flash`）+ Antigravity（`gemini-4-neon-high`，仅用于必须的真机浏览器/桌面验收）。
+> **资源策略**：以 **Antigravity（`agy` Ultra，仅限 Gemini 系列）** 担任独立 PM、高风险核心开发、架构与实机验收，以 **Pi（`magpie/auto/*` 免费开源模型池）** 承担主力编码、设计、文档与常规审查，**Codex（`gpt-6.2-sol`，按量付费）** 仅作为按需兜底。
 
 ## 看板面板（Board panel）
 
@@ -63,8 +63,13 @@ ln -sfn "$(pwd)/swarm/swarm" ~/.local/bin/swarm
 ## 常用命令
 
 ```sh
-swarm init --title "实现账户资料编辑" --agent codex [--model <模型名>]
-swarm add <名字> --agent codex|agy|pi --role <角色> [--model <模型名>] [--thinking <级别>] "<任务简报>"
+# 推荐：从任意现有会话一键拉起独立 PM 会话并开团（默认 agy + gemini-4-neon-high）
+swarm start --title "实现账户资料编辑" [--agent agy|pi|codex] [--model <模型名>] [--thinking <级别>] [--cwd <目录>] [--force] "<任务需求>"
+
+# 将当前会话自身登记为 PM（仅在专门为任务新开的会话中使用）
+swarm init --title "实现账户资料编辑" --agent agy [--model <模型名>]
+
+swarm add <名字> --agent agy|pi|codex --role <角色> [--model <模型名>] [--thinking <级别>] "<任务简报>"
 swarm post "@pm [done] 已完成：改动文件 ...，测试命令与结果 ..."
 swarm read [--since N] [--last N] [--json]
 swarm wait [--since N] [--for NAME] [--timeout S] [--any]
@@ -86,7 +91,7 @@ swarm reset        # 清空看板（不动终端）
 ## 各 CLI 在 `hc` 下实测注意事项
 
 - **Codex**：以 `codex --no-daemon -s workspace-write -c sandbox_workspace_write.network_access=true` 启动（支持可选 `-m` 与 `-c model_reasoning_effort=<级别>`）。默认沙盒无法连通 `hc`，所以必须开启 `network_access=true`；信任目录弹窗不回报表状态，`swarm status` / `swarm watch` 会读取终端画面识别卡住。
-- **Antigravity**（`agy -i`）：信任目录和首次执行看板命令会请求审批；工作中收到的消息会排队等待当前轮结束。额度有限，只留给真实浏览器/桌面验收。
+- **Antigravity**（`agy --add-dir <swarm目录> -i`）：启动时已自动挂载 `swarm/` 规则目录，跨项目也能直接读取 `RULES.md` / `MODELS.md` / `roles/*.md`；信任目录和首次执行 `swarm` 命令会请求审批，可在 Herdr 侧栏「等你处理 → 切过去」批准一次；工作中收到的消息会排队等待当前轮结束。
 - **Pi**：以交互式常驻会话启动（`pi --no-session`，**不使用 `--print`**），确保后续 `@名字` 唤醒可以持续多轮协作。支持 `--model` 与 `--thinking`。
 - **重新拉起已退出的成员**：已退出的成员仍保留在看板名单里，先 `swarm kill <名字>`，再重新 `swarm add`。
 

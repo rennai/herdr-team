@@ -7,7 +7,8 @@ overwrite each other: the late one rereads and retries. Posting a message wakes
 the members it names with `hc send`, the way @name wakes a worker in a swarm.
 The lead is the PM (`pm`): it plans, hands out work and signs it off.
 
-  swarm init --title "..." [--agent A] [--model M]               the PM starts the board
+  swarm start --title "..." [--agent A] [--model M] [--thinking L] [--cwd DIR] [--force] "brief"
+  swarm init --title "..." [--agent A] [--model M]               the PM registers itself on the board
   swarm add NAME --agent codex|agy|pi --role ROLE [--model M] [--thinking L] "brief"
   swarm post "@engineer the profile edit API and page are yours"
   swarm read [--since N] [--json]
@@ -204,6 +205,9 @@ def fmt(p):
     return f"#{p['seq']} {p['at'][11:16]} {p['from']} → {to}{tag}{warn}\n    {p['text']}"
 
 
+DEFAULT_PM_AGENT = "agy"
+DEFAULT_PM_MODEL = {"agy": "gemini-4-neon-high"}
+
 AGENTS = {
     # Each supported CLI is started interactively through hc so `hc send` can wake it for follow-ups.
     "codex": lambda prompt, model, thinking=None: [
@@ -214,6 +218,7 @@ AGENTS = {
     ],
     "agy": lambda prompt, model, thinking=None: [
         "agy",
+        "--add-dir", str(HERE),
         *(["--model", model] if model else []),
         *(["--effort", thinking] if thinking else []),
         "-i", prompt,
@@ -225,6 +230,62 @@ AGENTS = {
         prompt,
     ],
 }
+
+
+def cmd_start(a):
+    """Launch a dedicated interactive PM session for a task from any existing session."""
+    core = Core()
+    board, _ = load(core)
+    if board["members"].get(LEAD) and not a.force:
+        sys.exit("swarm: this board already has a PM (use --force to start over)")
+    model = a.model or DEFAULT_PM_MODEL.get(a.agent)
+    cwd = str(Path(a.cwd or os.getcwd()).resolve())
+    role_file = HERE / "roles" / f"{LEAD}.md"
+    rules = HERE / "RULES.md"
+    models = HERE / "MODELS.md"
+    cmd = swarm_cmd()
+    prompt = (
+        f"你是这个项目团队的 PM（项目负责人），当前目标项目目录是 {cwd}。"
+        f"先读 {rules}、{models} 和 {role_file}。"
+        f"看板 {BOARD} 已由 {cmd} start 初始化完成（标题：{a.title}），你已登记为 {LEAD}，**不要再运行 {cmd} init**。"
+        f"严守 PM 纪律：你不写业务代码、不画图、不替成员跑测试；先侦察当前项目结构、技术栈与测试命令，"
+        f"划清文件边界与接口契约后，自主用 {cmd} add 派工（仅使用 {models} 所列模型）。"
+        f"全部验收通过后，发 {cmd} post \"@all [done] <总结、验证命令与结果、未完成项>\" 收工。"
+        f"用户任务需求：{a.brief}"
+    )
+    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking)
+    labels = ["--label", f"swarm={BOARD}", "--label", f"swarm.role={LEAD}", "--label", f"swarm.agent={a.agent}"]
+    mine = os.environ.get("HC_TERMINAL_ID")
+    if mine:  # show the PM in the same Herdr space as the caller
+        code, info = hc("get", mine, "--json")
+        for k in ("herdr.space",):
+            v = (info.get("labels") or {}).get(k)
+            if v:
+                labels += ["--label", f"{k}={v}"]
+    code, out = hc("run", "--bg", "--json", "--outlive-parent", "--name", LEAD, "--cwd", cwd, *labels, "--", *argv)
+    if code != 0 or "address" not in out:
+        sys.exit(f"swarm: hc run failed: {out}")
+
+    def change(b):
+        if a.force:
+            b.clear()
+            b.update(empty_board())
+        b["title"] = a.title
+        entry = {"agent": a.agent, "role": LEAD, "model": model, "terminal": out["address"],
+                 "cwd": cwd, "state": "live", "since": now()}
+        if a.thinking:
+            entry["thinking"] = a.thinking
+        b["members"][LEAD] = entry
+    update(core, change)
+    post = do_post(core, f"@{LEAD} {a.brief}", sender="boss", wake=False)
+
+    def mark(b):
+        for p in b["posts"]:
+            if p["seq"] == post["seq"]:
+                p["delivery"] = {LEAD: "argv"}
+    update(core, mark)
+    meta = " ".join(x for x in (a.agent, model, f"thinking={a.thinking}" if a.thinking else None) if x)
+    print(f"board {BOARD}: {a.title} ({LEAD} = {out['address']}, {meta}); brief is #{post['seq']}")
 
 
 def cmd_init(a):
@@ -515,6 +576,16 @@ def cmd_kill(a):
 def main():
     ap = argparse.ArgumentParser(prog="swarm", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("start")
+    s.add_argument("brief")
+    s.add_argument("--title", required=True)
+    s.add_argument("--agent", choices=sorted(AGENTS), default=DEFAULT_PM_AGENT)
+    s.add_argument("--model", help="model name for the PM (defaults to gemini-4-neon-high for agy)")
+    s.add_argument("--thinking", help="optional reasoning/thinking level forwarded to the selected CLI")
+    s.add_argument("--cwd")
+    s.add_argument("--force", action="store_true")
+    s.add_argument("--cmd", help=argparse.SUPPRESS)  # tests: a stand-in program
+    s.set_defaults(fn=cmd_start)
     s = sub.add_parser("init")
     s.add_argument("--title", required=True)
     s.add_argument("--agent", choices=sorted(AGENTS), default="pi")

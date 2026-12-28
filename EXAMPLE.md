@@ -29,12 +29,12 @@
 
 ## 建议分工
 
-- 由 **PM** 根据任务规模、模块耦合度与风险自主决定启动几个成员、分配哪些角色和模型（参考 `swarm/MODELS.md`），用户无需干预成员名单。
+- 由 **PM**（默认由 `swarm start` 拉起 `agy` + `gemini-4-neon-high`）根据任务规模、模块耦合度与风险自主决定启动几个成员、分配哪些角色和模型（参考 `swarm/MODELS.md`），用户无需干预成员名单。
 - 常见组合参考：
-  - `engineer`（如 `pi` + `glm-5.4` / `qwen4-max` / `deepseek-v4.1-flash`）负责资料页、接口或服务逻辑与单元测试，开工前先对齐接口契约与文件边界。
-  - 若涉及高风险权限或跨模块改造，可由 `senior`（如 `codex` 默认 `gpt-6.2-sol` 或 `pi` + `kimi-k3.1-pro`）牵头或把关。
-  - 若需要独立审查，可加 `reviewer`（如 `pi` + `kimi-k3.1-pro` / `deepseek-v4.1-flash`）只读检查访问控制、输入验证、持久化与测试覆盖。
-  - 若需要真实浏览器或桌面流程验收，可加 `qa`（`agy` + `gemini-4-neon-high`）按以上验收标准报告通过项、失败项、截图路径与未覆盖项。
+  - `engineer`（`pi` + `magpie/auto/glm-5.4` / `magpie/auto/qwen4-max` / `magpie/auto/deepseek-v4.1-flash`）负责资料页、接口或服务逻辑与单元测试，开工前先对齐接口契约与文件边界。
+  - 若涉及高风险权限或跨模块改造，可由 `senior`（`agy` + `gemini-4-neon-high`，常规核心可用 `pi` + `magpie/auto/kimi-k3.1-pro`；极端疑难再按需兜底 `codex`）牵头或把关。
+  - 若需要独立审查，可加 `reviewer`（常规 `pi` + `magpie/auto/kimi-k3.1-pro` 或 `magpie/auto/deepseek-v4.1-flash`，高风险 `agy` + `gemini-4-neon-high`）只读检查访问控制、输入验证、持久化与测试覆盖。
+  - 若需要真实浏览器或桌面流程验收，可加 `qa`（`agy` + `gemini-4-neon-high`）；纯后端接口自动化可用 `pi` + `magpie/auto/deepseek-v4.1-flash`。
 
 ## 交付说明
 
