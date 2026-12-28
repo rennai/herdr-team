@@ -7,9 +7,9 @@ overwrite each other: the late one rereads and retries. Posting a message wakes
 the members it names with `hc send`, the way @name wakes a worker in a swarm.
 The lead is the PM (`pm`): it plans, hands out work and signs it off.
 
-  swarm init --title "..." [--model M]         the PM starts the board
-  swarm add NAME --agent claude|codex|agy --role ROLE [--model M] "brief"
-  swarm post "@engineer the inventory screen is yours"
+  swarm init --title "..." [--agent A] [--model M]               the PM starts the board
+  swarm add NAME --agent codex|agy|pi --role ROLE [--model M] [--thinking L] "brief"
+  swarm post "@engineer the profile edit API and page are yours"
   swarm read [--since N] [--json]
   swarm wait [--since N] [--for NAME] [--timeout S]   (--version V: until the board changes at all)
   swarm status [--json]
@@ -24,6 +24,7 @@ import json
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
 import threading
@@ -130,7 +131,7 @@ def me(board, given=None):
 
 
 def recipients(board, text, sender):
-    # The @names a post starts with are who it is for; "問題直接 @coder 或 @artist" later in the
+    # The @names a post starts with are who it is for. Later mentions do not wake a member.
     # text does not wake anyone. A post with no leading @name falls back to every @name in it.
     lead = re.match(r"^\s*((?:@[a-z][a-z0-9_-]{0,31}[\s,，、]*)+)", text)
     names = set(MENTION_RE.findall(lead.group(1) if lead else text))
@@ -140,9 +141,14 @@ def recipients(board, text, sender):
     return sorted((names & live) - {sender})
 
 
+def swarm_cmd():
+    return "swarm" if shutil.which("swarm") else str(Path(__file__).resolve())
+
+
 def deliver(board, post):
     """Wake each named member by typing the post into its terminal."""
     results = {}
+    cmd = swarm_cmd()
 
     def one(name):
         m = board["members"][name]
@@ -150,7 +156,7 @@ def deliver(board, post):
             results[name] = "no-terminal"  # e.g. a PM started from a plain shell: it reads the board
             return
         closing = post["done"] and post["from"] == LEAD  # the PM's [done] closes the run
-        hint = "專案收工了：不用回覆，停下來就好" if closing else f"回覆用 ./swarm/swarm post \"@{post['from']} …\"，看全部用 ./swarm/swarm read"
+        hint = "项目收工了：不用回复，停下来就好" if closing else f"回复用 {cmd} post \"@{post['from']} …\"，看全部用 {cmd} read"
         note = f"[看板 #{post['seq']}] {post['from']} → @{name}：{post['text']}\n（{hint}）"
         code, out = hc("send", m["terminal"], note)
         if code == 0:
@@ -199,12 +205,25 @@ def fmt(p):
 
 
 AGENTS = {
-    # Each company's CLI, started the way it works under hc (see README.md). model: that CLI's own name
-    # for one of its models (add --model), so the PM can give light work to a smaller model.
-    "claude": lambda prompt, model: ["claude", *(["--model", model] if model else []), prompt],
-    "codex": lambda prompt, model: ["codex", "--no-daemon", "-s", "workspace-write", *(["-m", model] if model else []),
-                                    "-c", "sandbox_workspace_write.network_access=true", prompt],
-    "agy": lambda prompt, model: ["agy", *(["--model", model] if model else []), "-i", prompt],
+    # Each supported CLI is started interactively through hc so `hc send` can wake it for follow-ups.
+    "codex": lambda prompt, model, thinking=None: [
+        "codex", "--no-daemon", "-s", "workspace-write",
+        *(["-m", model] if model else []),
+        *(["-c", f"model_reasoning_effort={thinking}"] if thinking else []),
+        "-c", "sandbox_workspace_write.network_access=true", prompt,
+    ],
+    "agy": lambda prompt, model, thinking=None: [
+        "agy",
+        *(["--model", model] if model else []),
+        *(["--effort", thinking] if thinking else []),
+        "-i", prompt,
+    ],
+    "pi": lambda prompt, model, thinking=None: [
+        "pi", "--no-session",
+        *(["--model", model] if model else []),
+        *(["--thinking", thinking] if thinking else []),
+        prompt,
+    ],
 }
 
 
@@ -234,9 +253,11 @@ def cmd_add(a):
     cwd = str(Path(a.cwd or os.getcwd()).resolve())
     role_file = HERE / "roles" / f"{a.role}.md"
     rules = HERE / "RULES.md"
-    prompt = (f"你是這個專案團隊的 {a.name}（{a.role}）。先讀 {rules} 和 {role_file}，照著做。"
-              f"你的任務：{a.brief}")
-    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, a.model)
+    cmd = swarm_cmd()
+    prompt = (f"你是这个项目团队的 {a.name}（{a.role}）。先读 {rules} 和 {role_file}，照着做。"
+              f"看板命令用 {cmd}（完成用 @pm [done]，卡住用 @pm [blocked]）。"
+              f"你的任务：{a.brief}")
+    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, a.model, a.thinking)
     labels = ["--label", f"swarm={BOARD}", "--label", f"swarm.role={a.role}", "--label", f"swarm.agent={a.agent}"]
     mine = os.environ.get("HC_TERMINAL_ID")
     if mine:  # show the member beside the PM in the Herdr window
@@ -250,8 +271,11 @@ def cmd_add(a):
         sys.exit(f"swarm: hc run failed: {out}")
 
     def change(b):
-        b["members"][a.name] = {"agent": a.agent, "role": a.role, "model": a.model, "terminal": out["address"],
-                                "cwd": cwd, "state": "live", "since": now()}
+        entry = {"agent": a.agent, "role": a.role, "model": a.model, "terminal": out["address"],
+                 "cwd": cwd, "state": "live", "since": now()}
+        if a.thinking:
+            entry["thinking"] = a.thinking
+        b["members"][a.name] = entry
     update(core, change)
     post = do_post(core, f"@{a.name} {a.brief}", sender=me(board), wake=False)
 
@@ -260,7 +284,8 @@ def cmd_add(a):
             if p["seq"] == post["seq"]:
                 p["delivery"] = {a.name: "argv"}
     update(core, mark)
-    print(f"{a.name} = {out['address']} ({a.agent}{' ' + a.model if a.model else ''}, {a.role}); brief is #{post['seq']}")
+    meta = " ".join(x for x in (a.agent, a.model, f"thinking={a.thinking}" if a.thinking else None) if x)
+    print(f"{a.name} = {out['address']} ({meta}, {a.role}); brief is #{post['seq']}")
 
 
 def cmd_post(a):
@@ -347,10 +372,10 @@ def cmd_reset(a):
 
 
 ESC = "\x1b["
-RGB = {"claude": (217, 119, 87), "codex": (16, 163, 127), "agy": (66, 133, 244)}
-MARK = {"claude": "🔥", "codex": "🌿", "agy": "💧"}
-STATE_ZH = {"working": "工作中", "blocked": "等你處理", "done": "完成", "idle": "待命", "killed": "離開",
-            "gone": "不在", "live": "在線"}
+RGB = {"codex": (16, 163, 127), "agy": (66, 133, 244), "pi": (168, 85, 247)}
+MARK = {"codex": "🌿", "agy": "💧", "pi": "π"}
+STATE_ZH = {"working": "工作中", "blocked": "等你处理", "done": "完成", "idle": "待命", "killed": "离开",
+            "gone": "不在", "live": "在线"}
 STATE_RGB = {"working": (230, 170, 40), "blocked": (225, 70, 70), "done": (70, 180, 90), "idle": (140, 140, 140)}
 
 
@@ -384,7 +409,7 @@ def cmd_watch(a):
         code, ls = hc("ls", "--json")
         live = {t["address"]: t for t in (ls.get("terminals") or [])} if isinstance(ls, dict) else {}
         cols, rows = os.get_terminal_size()
-        out = [color((150, 150, 150), "SWARM 看板  ", True) + color((235, 235, 235), board.get("title") or "（還沒開團）", True), ""]
+        out = [color((150, 150, 150), "SWARM 看板  ", True) + color((235, 235, 235), board.get("title") or "（还没开团）", True), ""]
         chips = []
         for name, m in board["members"].items():
             t = live.get(m.get("terminal")) if m.get("terminal") else None
@@ -411,7 +436,7 @@ def cmd_watch(a):
             lines.append(head)
             body = wrap(re.sub(r"^(@[a-z0-9_-]+\s*)+", "", p["text"]).strip(), max(20, cols - 6))
             if len(body) > 3:  # a long spec would push everything else off screen
-                body = body[:3] + [color((120, 120, 120), f"…（還有 {len(body) - 3} 行，swarm read 看全文）")]
+                body = body[:3] + [color((120, 120, 120), f"…（还有 {len(body) - 3} 行，swarm read 看全文）")]
             lines += ["     " + seg for seg in body]
             lines.append("")
         room = max(1, rows - len(out) - 1)
@@ -492,7 +517,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("init")
     s.add_argument("--title", required=True)
-    s.add_argument("--agent", default="claude")
+    s.add_argument("--agent", choices=sorted(AGENTS), default="pi")
     s.add_argument("--model", help="the PM's own model, shown on the panel")
     s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_init)
@@ -501,7 +526,8 @@ def main():
     s.add_argument("brief")
     s.add_argument("--agent", choices=sorted(AGENTS), required=True)
     s.add_argument("--role", required=True)
-    s.add_argument("--model", help="that CLI's name for the model, e.g. claude: opus, sonnet, haiku")
+    s.add_argument("--model", help="the model name accepted by the selected CLI")
+    s.add_argument("--thinking", help="optional reasoning/thinking level forwarded to the selected CLI")
     s.add_argument("--cwd")
     s.add_argument("--cmd", help=argparse.SUPPRESS)  # tests: a stand-in program
     s.set_defaults(fn=cmd_add)

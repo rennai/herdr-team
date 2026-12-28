@@ -1,91 +1,261 @@
 // Swarm board: the cross-company swarm, live, in Herdr's right-hand panel.
 // Laid out after Antigravity's swarm view (title and Live; overview, board, members and a
-// hive graph with a replay bar), with a few things of its own: each hexagon's outline fills
-// in green as that member's tasks are done, a dot in the sender's colour flies to whoever a
-// new post names, the replay bar shows the whole run as a strip of posts you can click, and
-// a banner says who is waiting for your approval and takes you there.
+// tree relationship graph with a replay bar): rounded-rectangle member cards arranged in a
+// tree under the PM, animated connection ports with breathing/ripple rings, smooth curved
+// connector lines, and comet-trail flight animations whenever members send messages.
 // The board is an hc shared document; the panel reads it through the `swarm` tool and
 // sleeps in `swarm wait` until somebody posts, so it costs nothing while quiet.
 
 import { View, div, image, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, Slider, SliderTrack, SliderIndicator, SliderThumb, SliderState } from "gpui-base";
-import { exec, home, terminals, theme, run, props as hostProps } from "herdr";
+import { exec, appHome, terminals, theme, run, props as hostProps } from "herdr";
 
-const VENDOR = { claude: "#D97757", codex: "#10A37F", agy: "#4285F4" };
-const VENDOR_NAME = { claude: "Claude Code", codex: "Codex", agy: "Antigravity" };
-const PROGRAM = { claude: "claude", codex: "codex", agy: "antigravity" };
+const VENDOR = { codex: "#10A37F", agy: "#4285F4", pi: "#A855F7" };
+const VENDOR_NAME = { codex: "Codex", agy: "Antigravity", pi: "Pi" };
+const PROGRAM = { codex: "codex", agy: "antigravity", pi: "pi" };
 const LEAD = "pm";
-const ROLE = { pm: "PM", senior: "資深工程師", engineer: "工程師", designer: "遊戲企劃", artist: "美術設計師", qa: "QA 測試" };
-const ROLE_ORDER = ["senior", "engineer", "designer", "artist", "qa"];
-const STATE = { working: "工作中", blocked: "等你處理", done: "完成", idle: "待命", killed: "離開", gone: "不在", live: "在線" };
+const ROLE = {
+  pm: "项目协调",
+  senior: "技术负责人",
+  engineer: "全栈工程师",
+  designer: "产品设计",
+  visual: "视觉设计",
+  reviewer: "代码审查",
+  qa: "测试验收",
+  architect: "架构师",
+};
+const ROLE_ORDER = ["senior", "engineer", "designer", "visual", "reviewer", "qa", "architect"];
+const STATE = { working: "工作中", blocked: "等你处理", done: "完成", idle: "待命", killed: "离开", gone: "不在", live: "在线" };
 
-const GREEN = "#5E8F3F", GREEN_FILL = "#EEF4E7";
+const GREEN = "#5E8F3F", GREEN_FILL = "#EEF4E7", GREEN_DARK_FILL = "#18281D";
 const BLUE = "#3D7BD9";
-const AMBER = "#D2961B", AMBER_FILL = "#FFF6E3";
+const AMBER = "#D2961B", AMBER_FILL = "#FFF6E3", AMBER_DARK_FILL = "#2D2312";
 const GREY = "#C8CDD4", LIVE = "#3FA34D";
-const FLIGHT_MS = 900;    // a post's dot takes this long to reach the members it names
-const FRESH_MS = 12000;   // how long the newest post's arrows stay up when live
+const FLIGHT_MS = 950;    // comet packet flight duration
+const ARRIVAL_MS = 600;   // destination port arrival ripple duration
+const FRESH_MS = 12000;   // how long the newest post's highlighted route stays up when live
+const CARD_RADIUS = 12;
 
-// ---- hive geometry: flat-top hexagons sized to the panel, the PM in the middle ----
+// ---- geometry, curves & polyline sampling ----
 
-const HEX = [[0.25, 0], [0.75, 0], [1, 0.5], [0.75, 1], [0.25, 1], [0, 0.5]];
-
-function geometry(width, count) {
-  const gap = 8;
-  const hw = Math.max(128, Math.min(196, Math.floor((width - 40 - gap * 4) / 2.5)));
-  const hh = Math.round(hw * 0.866);
-  const slots = [ // in the order of ROLE_ORDER, then by name
-    [0, -(hh + gap)],
-    [-(hw * 0.75 + gap), hh / 2 + gap / 2],
-    [hw * 0.75 + gap, hh / 2 + gap / 2],
-    [-(hw * 0.75 + gap), -(hh / 2 + gap / 2)],
-    [hw * 0.75 + gap, -(hh / 2 + gap / 2)],
-    [0, hh + gap],
-  ];
-  const used = [[0, 0], ...slots.slice(0, Math.min(count, slots.length))];
-  const top = Math.min(...used.map(([, y]) => y)) - hh / 2;
-  const bottom = Math.max(...used.map(([, y]) => y)) + hh / 2;
-  const w = Math.round(hw * 2.5 + gap * 2 + 4);
-  return { hw, hh, slots, w, h: Math.round(bottom - top + 4), cx: w / 2, cy: 2 - top };
+function makeNode(left, top, w, h, row, col) {
+  const x = left + w / 2;
+  const y = top + h / 2;
+  return {
+    x, y, w, h,
+    left, top, right: left + w, bottom: top + h,
+    row, col,
+    topPort: [x, top],
+    bottomPort: [x, top + h],
+    leftPort: [left, y],
+    rightPort: [left + w, y],
+  };
 }
 
-const hexPoints = (w, h, inset) => HEX.map(([x, y]) => [inset + x * (w - 2 * inset), inset + y * (h - 2 * inset)]);
+function treeLayout(width, childCount) {
+  const count = Math.max(1, childCount);
+  const canvasW = Math.min(540, Math.max(280, Math.round(width - 28)));
+  const padLeft = 10;
+  const trunkX = padLeft + 14;
+  const branchGap = 24;
+  const rightLane = 64;
+  const rootW = Math.max(200, canvasW - padLeft - rightLane);
+  const rootH = 62;
+  const root = makeNode(padLeft, 10, rootW, rootH, 0, 0);
+  root.trunkOut = [trunkX, root.bottom];
 
-function hexPath(w, h, inset, stroke, dash) {
-  let b = stroke ? PathBuilder.stroke(stroke) : PathBuilder.fill();
-  if (dash) b = b.dash_array(dash);
-  return b.add_polygon(hexPoints(w, h, inset), true).build();
-}
-
-// The outline from the top-left corner, clockwise, `part` (0..1) of the way round.
-function hexArc(w, h, inset, stroke, part) {
-  const pts = hexPoints(w, h, inset);
-  const edges = Math.max(0, Math.min(1, part)) * 6;
-  let b = PathBuilder.stroke(stroke).move_to(pts[0][0], pts[0][1]);
-  for (let i = 0; i < 6 && i < edges; i++) {
-    const [ax, ay] = pts[i], [bx, by] = pts[(i + 1) % 6];
-    const f = Math.min(1, edges - i);
-    b = b.line_to(ax + (bx - ax) * f, ay + (by - ay) * f);
+  const childLeft = trunkX + branchGap;
+  const childW = Math.max(176, (padLeft + rootW) - childLeft);
+  const childH = 62;
+  const rootGapY = 18;
+  const gapY = 12;
+  const slots = [];
+  for (let i = 0; i < count; i++) {
+    const top = root.bottom + rootGapY + i * (childH + gapY);
+    slots.push(makeNode(childLeft, top, childW, childH, i + 1, 0));
   }
+  const last = slots[slots.length - 1];
+  return {
+    mode: "left-trunk",
+    trunkX,
+    rightLane,
+    w: canvasW,
+    h: Math.round(last.bottom + 18),
+    root,
+    slots,
+    rows: count,
+  };
+}
+
+function sampleCubic(p0, p1, p2, p3, steps = 32) {
+  const pts = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps, u = 1 - t;
+    const x = u * u * u * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t * t * t * p3[0];
+    const y = u * u * u * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t * t * t * p3[1];
+    pts.push([x, y]);
+  }
+  return pts;
+}
+
+// Convert orthogonal or multi-segment waypoints into a smoothly rounded polyline.
+function sampleRoundedPolyline(raw, radius = 9, arcSteps = 6) {
+  const waypoints = [];
+  for (const pt of raw) {
+    const prev = waypoints[waypoints.length - 1];
+    if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > 0.5) waypoints.push(pt);
+  }
+  if (waypoints.length <= 2) return waypoints;
+  const pts = [waypoints[0]];
+  for (let i = 1; i < waypoints.length - 1; i++) {
+    const a = waypoints[i - 1], b = waypoints[i], c = waypoints[i + 1];
+    const d1 = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const d2 = Math.hypot(c[0] - b[0], c[1] - b[1]);
+    if (d1 < 0.5 || d2 < 0.5) continue;
+    const u1x = (a[0] - b[0]) / d1, u1y = (a[1] - b[1]) / d1;
+    const u2x = (c[0] - b[0]) / d2, u2y = (c[1] - b[1]) / d2;
+    // Skip rounding if collinear
+    if (Math.abs(u1x * u2y - u1y * u2x) < 0.01) {
+      pts.push(b);
+      continue;
+    }
+    const r = Math.min(radius, d1 * 0.45, d2 * 0.45);
+    const pStart = [b[0] + u1x * r, b[1] + u1y * r];
+    const pEnd = [b[0] + u2x * r, b[1] + u2y * r];
+    pts.push(pStart);
+    for (let s = 1; s <= arcSteps; s++) {
+      const t = s / arcSteps, u = 1 - t;
+      pts.push([
+        u * u * pStart[0] + 2 * u * t * b[0] + t * t * pEnd[0],
+        u * u * pStart[1] + 2 * u * t * b[1] + t * t * pEnd[1],
+      ]);
+    }
+  }
+  pts.push(waypoints[waypoints.length - 1]);
+  return pts;
+}
+
+function measurePolyline(pts) {
+  const cum = [0];
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    total += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    cum.push(total);
+  }
+  return { cum, total: Math.max(0.001, total) };
+}
+
+function pointAt(pts, cum, total, t) {
+  const target = Math.max(0, Math.min(1, t)) * total;
+  let i = 1;
+  while (i < cum.length - 1 && cum[i] < target) i++;
+  const a = pts[i - 1], b = pts[i];
+  const segLen = Math.max(0.001, cum[i] - cum[i - 1]);
+  const f = Math.max(0, Math.min(1, (target - cum[i - 1]) / segLen));
+  const dx = b[0] - a[0], dy = b[1] - a[1], d = Math.hypot(dx, dy) || 1;
+  return { x: a[0] + dx * f, y: a[1] + dy * f, ux: dx / d, uy: dy / d };
+}
+
+function slicePolyline(pts, cum, total, t0, t1) {
+  const a = Math.max(0, Math.min(1, t0));
+  const b = Math.max(a, Math.min(1, t1));
+  if (b - a < 0.0005) return [];
+  const d0 = a * total, d1 = b * total;
+  const out = [];
+  const start = pointAt(pts, cum, total, a);
+  out.push([start.x, start.y]);
+  for (let i = 1; i < pts.length - 1; i++) {
+    if (cum[i] > d0 && cum[i] < d1) out.push(pts[i]);
+  }
+  const end = pointAt(pts, cum, total, b);
+  out.push([end.x, end.y]);
+  return out;
+}
+
+function treeRoute(layout, childNode) {
+  const start = layout.root.trunkOut;
+  const end = childNode.leftPort;
+  const pts = sampleRoundedPolyline([start, [layout.trunkX, childNode.y], end], 10);
+  return { pts, fromPort: start, toPort: end, isPeer: false };
+}
+
+function messageRoute(layout, fromKey, toKey, nodeMap) {
+  const a = nodeMap[fromKey], b = nodeMap[toKey];
+  if (!a || !b) return null;
+  if (fromKey === LEAD) return treeRoute(layout, b);
+  if (toKey === LEAD) {
+    const r = treeRoute(layout, a);
+    return { pts: [...r.pts].reverse(), fromPort: r.toPort, toPort: r.fromPort, isPeer: false };
+  }
+  // Peer-to-peer communication routed along the dedicated right lane, layered by row span
+  const p0 = a.rightPort, p3 = b.rightPort;
+  const rowSpan = Math.abs(a.row - b.row);
+  const bow = Math.min(layout.rightLane - 10, 22 + Math.max(0, rowSpan - 1) * 14);
+  const pts = sampleCubic(p0, [p0[0] + bow, p0[1]], [p3[0] + bow, p3[1]], p3, 36);
+  return { pts, fromPort: p0, toPort: p3, isPeer: true };
+}
+
+function polylinePath(pts, width, dash) {
+  if (!pts || pts.length < 2) return null;
+  let b = PathBuilder.stroke(width);
+  if (dash) b = b.dash_array(dash);
+  b = b.move_to(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length; i++) b = b.line_to(pts[i][0], pts[i][1]);
   return b.build();
 }
 
-const paint = (path, color) => window.paint_path(path, Background.solid(color)).absolute().top(0).left(0).size_full();
+function roundedRectStrokePath(w, h, r, inset, stroke, dash) {
+  const x = inset, y = inset;
+  const rw = Math.max(2, w - inset * 2);
+  const rh = Math.max(2, h - inset * 2);
+  const rad = Math.min(r, rw / 2, rh / 2);
+  let b = PathBuilder.stroke(stroke);
+  if (dash) b = b.dash_array(dash);
+  return b
+    .move_to(x + rad, y)
+    .line_to(x + rw - rad, y)
+    .curve_to(x + rw, y + rad, x + rw, y)
+    .line_to(x + rw, y + rh - rad)
+    .curve_to(x + rw - rad, y + rh, x + rw, y + rh)
+    .line_to(x + rad, y + rh)
+    .curve_to(x, y + rh - rad, x, y + rh)
+    .line_to(x, y + rad)
+    .curve_to(x + rad, y, x, y)
+    .close()
+    .build();
+}
+
+const paint = (path, color, alpha = 1) =>
+  window.paint_path(path, alpha < 1 ? Background.solid(color).opacity(alpha) : Background.solid(color))
+    .absolute().top(0).left(0).size_full();
 
 // ---- board helpers ----
 
 const clock = (at) => (at ?? "").slice(11, 16);
 const ms = (at) => (at ? Date.parse(at) : NaN);
 const strip = (text) => text.replace(/^(@[a-z0-9_-]+[\s,，、]*)+/, "");
-const ease = (x) => 1 - Math.pow(1 - x, 3);
+const easeOutCubic = (x) => 1 - Math.pow(1 - x, 3);
+const easeInOutCubic = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
 const closedRun = (posts) => posts.some((p) => p.from === LEAD && p.done);
 const roleOf = (members, n) => ROLE[members[n]?.role ?? n] ?? n;
 const named = (p, members) => (p.to?.length ? p.to : Object.keys(members).filter((n) => n !== p.from));
 
+function isDarkHex(hex) {
+  if (typeof hex !== "string" || !hex.startsWith("#")) return false;
+  const h = hex.length === 4
+    ? `#${hex[1]}${hex[1]}${hex[2]}${hex[2]}${hex[3]}${hex[3]}`
+    : hex;
+  if (h.length < 7) return false;
+  const r = parseInt(h.slice(1, 3), 16);
+  const g = parseInt(h.slice(3, 5), 16);
+  const b = parseInt(h.slice(5, 7), 16);
+  return Number.isFinite(r + g + b) && (0.299 * r + 0.587 * g + 0.114 * b) < 128;
+}
+
 function span(a, b) {
   const s = Math.max(0, Math.round((b - a) / 1000));
   const m = Math.floor(s / 60);
-  return m >= 60 ? `${Math.floor(m / 60)} 小時 ${m % 60} 分` : `${m} 分 ${s % 60} 秒`;
+  return m >= 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分钟` : `${m} 分 ${s % 60} 秒`;
 }
 
 function ordered(members) {
@@ -117,11 +287,11 @@ function progress(members, posts) {
 export default class SwarmBoard extends View {
   init(given, cx) {
     const props = { ...(hostProps() ?? {}), ...(given ?? {}) };
-    this.swarm = props.swarm ?? `${home()}/Documents/GitHub/herdr-swarm-kit/swarm/swarm`;
+    this.swarm = props.swarm ?? `${appHome()}/mods/swarm-board/swarm/swarm`;
     this.board = null;
     this.error = null;
     this.tab = props.tab ?? "graph";
-    this.mode = "hive";      // hive | mentions
+    this.mode = "graph";     // graph | mentions
     this.cursor = Number.isInteger(props.cursor) ? props.cursor : null; // null = live, else how many posts are shown
     this.playing = false;
     this.pacing = "even";    // even | real
@@ -130,7 +300,7 @@ export default class SwarmBoard extends View {
     this.slider = null;
     this.sliderMax = -1;
     this.width = 480;
-    this.flight = null;      // {seq, start}: the post whose dot is in the air
+    this.flight = null;      // {seq, start}: the post whose message packet is in flight / arriving
     this.flying = false;
 
     cx.spawn(async (cx) => {
@@ -165,24 +335,47 @@ export default class SwarmBoard extends View {
       }
     });
 
-    // Replay clock.
+    // Unified tick: drives replay playback, gentle port/route animations on the graph tab,
+    // and 1s live status refreshes on other tabs.
     let wait = 0;
-    cx.timer.every(100, (cx) => {
-      if (!this.playing) return;
-      const posts = this.board?.posts ?? [];
-      const at = this.cursor ?? posts.length;
-      if (at >= posts.length) { this.playing = false; this.cursor = null; this.slider?.set_value(posts.length); cx.notify(); return; }
-      wait -= 100 * this.speed;
-      if (wait > 0) return;
-      this.cursor = at + 1;
-      this.slider?.set_value(this.cursor);
-      this.fly(posts[this.cursor - 1], cx);
-      const gap = posts[this.cursor] && posts[this.cursor - 1] ? (ms(posts[this.cursor].at) - ms(posts[this.cursor - 1].at)) / 60 : 900;
-      wait = this.pacing === "even" ? 1200 : Math.min(4000, Math.max(400, gap || 1200));
-      cx.notify();
+    let tickCount = 0;
+    cx.timer.every(60, (cx) => {
+      tickCount++;
+      let shouldNotify = false;
+
+      if (this.playing) {
+        const posts = this.board?.posts ?? [];
+        const at = this.cursor ?? posts.length;
+        if (at >= posts.length) {
+          this.playing = false;
+          this.cursor = null;
+          this.slider?.set_value(posts.length);
+          shouldNotify = true;
+        } else {
+          wait -= 60 * this.speed;
+          if (wait <= 0) {
+            this.cursor = at + 1;
+            this.slider?.set_value(this.cursor);
+            this.fly(posts[this.cursor - 1], cx);
+            const gap = posts[this.cursor] && posts[this.cursor - 1]
+              ? (ms(posts[this.cursor].at) - ms(posts[this.cursor - 1].at)) / 60
+              : 900;
+            wait = this.pacing === "even" ? 1350 : Math.min(4000, Math.max(450, gap || 1350));
+            shouldNotify = true;
+          }
+        }
+      }
+
+      // Smooth port pulse & residual route glow when viewing the relationship graph
+      if (this.tab === "graph" && !this.flying) {
+        shouldNotify = true;
+      } else if (tickCount % 16 === 0) {
+        // ~1s refresh for clocks, live terminal states, and approval banner on other tabs
+        shouldNotify = true;
+      }
+
+      if (shouldNotify) cx.notify();
     });
-    // Member states come live from Herdr; the clock and the waiting banner tick on this.
-    cx.timer.every(1000, (cx) => cx.notify());
   }
 
   syncSlider(n) {
@@ -193,18 +386,20 @@ export default class SwarmBoard extends View {
       const k = Math.round(Number(v));
       this.cursor = k >= (this.board?.posts?.length ?? 0) ? null : k;
       this.playing = false;
+      const posts = this.board?.posts ?? [];
+      if (k > 0 && posts[k - 1]) this.fly(posts[k - 1], cx);
       cx.notify();
     });
   }
 
-  // Send a post's dot on its way; frames run only while one is in the air.
+  // Send a post's comet packet on its way at ~30fps through flight + arrival ripple.
   fly(post, cx) {
     if (!post) return;
     this.flight = { seq: post.seq, start: Date.now() };
     if (this.flying) return;
     this.flying = true;
     cx.spawn(async (cx) => {
-      while (this.flight && Date.now() - this.flight.start < FLIGHT_MS + 100) {
+      while (this.flight && Date.now() - this.flight.start < FLIGHT_MS + ARRIVAL_MS + 100) {
         await cx.sleep(33);
         cx.notify();
       }
@@ -214,12 +409,26 @@ export default class SwarmBoard extends View {
   }
 
   seek(k, cx, fly) {
-    const n = this.board?.posts?.length ?? 0;
+    const posts = this.board?.posts ?? [];
+    const n = posts.length;
     this.cursor = k >= n ? null : Math.max(0, k);
     this.playing = false;
     this.slider?.set_value(this.cursor ?? n);
-    if (fly && this.cursor) this.fly(this.board.posts[this.cursor - 1], cx);
+    const active = this.cursor == null ? posts[n - 1] : posts[this.cursor - 1];
+    if (fly && active) this.fly(active, cx);
     cx.notify();
+  }
+
+  replayPost(seq, cx) {
+    const posts = this.board?.posts ?? [];
+    const idx = posts.findIndex((p) => p.seq === seq);
+    if (idx < 0) return;
+    if (this.cursor == null && idx === posts.length - 1) {
+      this.fly(posts[idx], cx);
+      cx.notify();
+      return;
+    }
+    this.seek(idx + 1, cx, true);
   }
 
   goTo(terminal) {
@@ -255,7 +464,7 @@ export default class SwarmBoard extends View {
         .child(div().text_size(11.5).font_semibold().text_color(t.dim).child("SWARM"))
         .when(vendors.length > 0, (el) => el.child(h_flex().gap(3).items_center().children(vendors.map((a) => this.icon(a, 14)))))
         .when(count > 0, (el) => el.child(div().text_size(11.5).text_color(t.dim)
-          .child(vendors.length > 1 ? `${vendors.length} 家 · ${count} 位成員` : `${count} 位成員`)))
+          .child(vendors.length > 1 ? `${vendors.length} 家 · ${count} 位成员` : `${count} 位成员`)))
         .child(div().flex_1())
         .child(this.liveBadge(t, "live-head")))
       .child(div().text_size(15.5).font_semibold().line_height("22px").text_color(t.foreground).child(b?.title || "Swarm"));
@@ -271,10 +480,10 @@ export default class SwarmBoard extends View {
         .when(count != null, (el) => el.child(div().text_size(12.5).text_color(t.dim).child(String(count))));
     };
     return h_flex().gap(20).px(18).pt(4).border_b(1).border_color(t.border)
-      .child(tab("overview", "總覽"))
+      .child(tab("overview", "总览"))
       .child(tab("board", "看板", nPosts))
-      .child(tab("members", "成員", nMembers))
-      .child(tab("graph", "關係圖"));
+      .child(tab("members", "成员", nMembers))
+      .child(tab("graph", "关系"));
   }
 
   liveBadge(t, id) {
@@ -286,184 +495,518 @@ export default class SwarmBoard extends View {
   }
 
   // Who is waiting for you to approve something; a click takes you to their terminal.
-  waiting(t, members, live) {
+  waiting(t, members, live, dark) {
     if (this.cursor != null) return null;
     const who = Object.entries(members).filter(([, m]) => this.liveState(m, live) === "blocked");
     if (!who.length) return null;
-    const on = Math.floor(Date.now() / 1000) % 2 === 0;
+    const on = Math.floor(Date.now() / 650) % 2 === 0;
+    const fill = dark ? AMBER_DARK_FILL : AMBER_FILL;
+    const hoverFill = dark ? "#3A2D15" : "#FFEFCC";
     return v_flex().gap(6).px(16).pt(10).children(who.map(([n, m]) =>
-      h_flex().id(`wait-${n}`).gap(10).items_center().px(12).py(9).rounded(10).bg(AMBER_FILL).border_1().border_color(AMBER)
-        .cursor_pointer().hover((s) => s.bg("#FFEFCC"))
+      h_flex().id(`wait-${n}`).gap(10).items_center().px(12).py(9).rounded(10).bg(fill).border_1().border_color(AMBER)
+        .cursor_pointer().hover((s) => s.bg(hoverFill))
         .on_click(() => this.goTo(m.terminal))
         .child(div().w(8).h(8).rounded(4).bg(AMBER).opacity(on ? 1 : 0.3))
         .child(this.icon(m.agent, 18))
         .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(`${roleOf(members, n)}在等你同意`))
-        .child(div().text_size(12.5).font_semibold().text_color(AMBER).child("切過去 →"))));
+        .child(div().text_size(12.5).font_semibold().text_color(AMBER).child("切过去 →"))));
   }
 
-  // ---- graph ----
+  // ---- tree graph ----
 
-  hexagon(g, key, x, y, look, part, body) {
-    const W = g.hw, H = g.hh;
-    return div().id(key).absolute().left(Math.round(x - W / 2)).top(Math.round(y - H / 2)).w(W).h(H)
-      .child(paint(hexPath(W, H, 2, 0, null), look.fill))
-      .when(!look.urgent, (el) => el.child(paint(hexPath(W, H, 2, look.width, look.dash), look.border)))
-      .when(part > 0, (el) => el.child(paint(hexArc(W, H, 2.5, 5, part), GREEN)))
-      .when(!!look.urgent, (el) => el.child(paint(hexPath(W, H, 2.5, 5, null), AMBER_FILL)).child(paint(hexPath(W, H, 2.5, 3, [8, 5]), AMBER)))
-      .when(!!look.lit, (el) => el.child(paint(hexPath(W, H, 2, 3, null), BLUE)))
-      .child(v_flex().absolute().top(0).left(0).size_full().items_center().justify_center().px(16).gap(3).children(body));
+  cardPalette(t, dark, state, complete, litColor) {
+    const baseFill = dark ? (t.raised ?? t.background ?? "#1E222A") : "#FFFFFF";
+    const baseBorder = dark ? (t.border ?? "#323846") : "#D6DCE5";
+    let fill = baseFill;
+    let border = baseBorder;
+    let dash = null;
+    let urgent = false;
+    let borderWidth = 1.5;
+
+    if (state === "blocked") {
+      fill = dark ? AMBER_DARK_FILL : AMBER_FILL;
+      border = AMBER;
+      dash = [6, 4];
+      urgent = true;
+      borderWidth = 2;
+    } else if (state === "killed" || state === "gone") {
+      fill = dark ? (t.background ?? "#181B21") : "#F5F6F8";
+      border = baseBorder;
+      dash = [4, 4];
+    } else if (state === "working") {
+      fill = dark ? "#182334" : "#F4F8FE";
+      border = dark ? "#345995" : "#B5CBEB";
+    } else if (complete) {
+      fill = dark ? GREEN_DARK_FILL : GREEN_FILL;
+      border = dark ? "#3B6B40" : "#B3D1A0";
+    }
+
+    return {
+      fill,
+      border: litColor && !urgent ? litColor : border,
+      dash,
+      urgent,
+      borderWidth: litColor ? 2 : borderWidth,
+      litColor,
+    };
   }
 
-  look(state, complete, lit) {
-    let l = { fill: "#FFFFFF", border: GREY, width: 1.5 };
-    if (state === "blocked") l = { fill: AMBER_FILL, border: AMBER, width: 2.5, dash: [7, 5], urgent: true }; // drawn over the progress
-    else if (state === "killed" || state === "gone") l = { fill: "#F6F6F7", border: GREY, width: 1.5, dash: [4, 4] };
-    else if (state === "working") l = { fill: "#F6F9FE", border: "#B7C9E6", width: 1.5 };
-    else if (complete) l = { fill: GREEN_FILL, border: GREY, width: 1.5 };
-    return { ...l, lit };
+  nodeCard(key, node, look, part, body, onClick, dark, t) {
+    const trackBg = dark ? "#2B313C" : "#E5E9F0";
+    const pct = Math.max(0, Math.min(1, part || 0));
+    const card = div().id(key).absolute()
+      .left(Math.round(node.left)).top(Math.round(node.top))
+      .w(Math.round(node.w)).h(Math.round(node.h))
+      .rounded(CARD_RADIUS)
+      .bg(look.fill)
+      .overflow_hidden()
+      .when(!look.dash, (el) => el.border(look.borderWidth).border_color(look.border))
+      .when(!look.ghost, (el) => el.shadow_sm())
+      .when(!!onClick, (el) => el.cursor_pointer().on_click(onClick))
+      .when(!!look.dash, (el) => el.child(paint(roundedRectStrokePath(node.w, node.h, CARD_RADIUS, 1.25, look.borderWidth, look.dash), look.border)))
+      .when(!!look.litColor && !look.urgent, (el) =>
+        el.child(paint(roundedRectStrokePath(node.w, node.h, CARD_RADIUS, 1.25, 2.5, null), look.litColor, 0.9)))
+      .child(v_flex().absolute().top(0).left(0).size_full().px(12).pt(8).pb(pct > 0 ? 11 : 8).justify_center().children(body))
+      .when(pct > 0, (el) =>
+        el.child(h_flex().absolute().left(12).right(12).bottom(5).h(3).rounded(2).bg(trackBg).overflow_hidden()
+          .child(div().h_full().rounded(2).bg(GREEN).flex_grow(pct))
+          .child(div().h_full().flex_grow(Math.max(0.0001, 1 - pct)))));
+    return card;
   }
 
-  memberBody(t, members, n, pg, state) {
-    const m = members[n];
-    const dot = state === "blocked" ? AMBER : state === "working" ? LIVE : state === "killed" || state === "gone" ? GREY : "#9CC48A";
+  pmBody(t, cap, state, settled, total, closed, dark) {
+    const dot = state === "blocked" ? AMBER : state === "working" ? LIVE : state === "killed" || state === "gone" ? GREY : "#7BB661";
+    const badgeBg = closed
+      ? (dark ? "#1E3624" : GREEN_FILL)
+      : (dark ? "#262C36" : "#F1F3F6");
+    const badgeColor = closed ? (dark ? "#7FD17A" : GREEN) : t.muted;
+    const cutout = dark ? (t.raised ?? t.background ?? "#1E222A") : "#FFFFFF";
     return [
-      div().text_size(14).font_semibold().text_color(t.foreground).child(roleOf(members, n)),
-      div().h(2),
-      div().relative().child(this.icon(m.agent, 28))
-        .child(div().absolute().top(-2).right(-5).w(9).h(9).rounded(5).bg(dot).border_1().border_color("#FFFFFF")),
-      div().text_size(11.5).text_color(t.muted).child(m.model ?? VENDOR_NAME[m.agent] ?? m.agent ?? ""),
-      h_flex().gap(4).items_center()
-        .child(div().text_size(11).text_color(state === "blocked" ? AMBER : t.dim).child(STATE[state] ?? state ?? ""))
-        .when(!!pg?.given, (el) => el.child(div().text_size(11).text_color(t.dim).child(`· ${pg.settled}/${pg.given}`))),
+      v_flex().flex_1().justify_center().w_full().child(
+        h_flex().gap(9).items_center().w_full()
+          .child(div().relative().flex_none()
+            .child(this.icon(cap.agent, 28))
+            .child(div().absolute().bottom(-1).right(-2).w(9).h(9).rounded(5).bg(dot).border_1().border_color(cutout)))
+          .child(v_flex().flex_1().min_w(0).gap(2)
+            .child(h_flex().gap(6).items_center().w_full()
+              .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("PM"))
+              .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(ROLE.pm))
+              .child(div().px(6).py(1).rounded(6).bg(badgeBg).text_size(10.5).font_semibold().text_color(badgeColor)
+                .child(closed ? `收工 ${settled}/${total}` : total ? `${settled}/${total}` : "在线")))
+            .child(div().truncate().text_size(11).text_color(t.dim)
+              .child(cap.model ?? VENDOR_NAME[cap.agent] ?? cap.agent ?? "协调中"))),
+      ),
     ];
   }
 
-  ends(g, a, z) {
-    const [x1, y1] = a, [x2, y2] = z;
-    const dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy) || 1, ux = dx / len, uy = dy / len;
-    const cut = g.hh * 0.31; // reaches into both hexes, so neighbours still show a clear arrow
-    return { ax: x1 + ux * cut, ay: y1 + uy * cut, bx: x2 - ux * cut, by: y2 - uy * cut, ux, uy };
+  memberBody(t, members, n, pg, state, dark) {
+    const m = members[n];
+    const dot = state === "blocked" ? AMBER : state === "working" ? LIVE : state === "killed" || state === "gone" ? GREY : "#7BB661";
+    const cutout = dark ? (t.raised ?? t.background ?? "#1E222A") : "#FFFFFF";
+    const complete = pg?.given > 0 && pg?.open === 0 && state !== "working";
+    const pillBg = state === "blocked"
+      ? (dark ? AMBER_DARK_FILL : AMBER_FILL)
+      : state === "working"
+        ? (dark ? "#1B2A42" : "#EFF4FC")
+        : complete
+          ? (dark ? "#1E3624" : GREEN_FILL)
+          : (dark ? "#262B35" : "#F2F3F5");
+    const pillColor = state === "blocked"
+      ? AMBER
+      : state === "working"
+        ? BLUE
+        : complete
+          ? (dark ? "#7FD17A" : GREEN)
+          : t.muted;
+    const roleLabel = roleOf(members, n);
+    return [
+      h_flex().gap(10).items_center().w_full()
+        .child(div().relative().flex_none()
+          .child(this.icon(m.agent, 24))
+          .child(div().absolute().bottom(-1).right(-2).w(8).h(8).rounded(4).bg(dot).border_1().border_color(cutout)))
+        .child(v_flex().flex_1().min_w(0).gap(1)
+          .child(h_flex().gap(5).items_center().w_full()
+            .child(div().truncate().text_size(13).font_semibold().text_color(t.foreground).child(roleLabel))
+            .when(n !== roleLabel, (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(n))))
+          .child(div().truncate().w_full().text_size(11.5).text_color(t.muted)
+            .child(m.model ?? VENDOR_NAME[m.agent] ?? m.agent ?? n)))
+        .child(v_flex().flex_none().items_end().gap(2)
+          .child(div().px(6).py(1).rounded(5).bg(pillBg).text_size(10.5)
+            .when(state === "blocked", (el) => el.font_semibold())
+            .text_color(pillColor)
+            .child(STATE[state] ?? state ?? ""))
+          .when(!!pg?.given, (el) => el.child(div().text_size(10.5).text_color(t.dim).child(`${pg.settled}/${pg.given}`)))),
+    ];
   }
 
-  line(g, a, z, color, width, arrow, part = 1) {
-    const e = this.ends(g, a, z);
-    const bx = e.ax + (e.bx - e.ax) * part, by = e.ay + (e.by - e.ay) * part;
-    const els = [paint(PathBuilder.stroke(width).move_to(e.ax, e.ay).line_to(bx, by).build(), color)];
-    if (arrow) {
-      const px = -e.uy, py = e.ux, h = 12, w = 6;
-      els.push(paint(PathBuilder.fill().add_polygon([[bx, by], [bx - e.ux * h + px * w, by - e.uy * h + py * w], [bx - e.ux * h - px * w, by - e.uy * h - py * w]], true).build(), color));
+  ghostCard(key, node, text, dark, t) {
+    const fill = dark ? (t.background ?? "#16191F") : "#F8F9FB";
+    const border = dark ? "#383F4D" : "#CFD6E0";
+    const look = { fill, border, dash: [5, 4], borderWidth: 1.5, ghost: true };
+    return this.nodeCard(key, node, look, 0, [
+      v_flex().flex_1().items_center().justify_center().w_full()
+        .child(div().text_size(12).text_color(t.dim).child(text)),
+    ], null, dark, t);
+  }
+
+  // Animated connection port sitting on a card edge: core dot + breathing/ripple ring + optional burst ring.
+  portDot(x, y, color, cutoutBg, now, phase, mode, burstP, burstColor) {
+    const els = [];
+    const px = Math.round(x), py = Math.round(y);
+
+    // Ambient pulse ring
+    if (mode === "urgent") {
+      for (const offset of [0, 0.5]) {
+        const c = ((now / 1100 + phase + offset) % 1);
+        const r = 4 + 10 * easeOutCubic(c);
+        const d = Math.round(r * 2);
+        els.push(div().absolute().left(Math.round(px - r)).top(Math.round(py - r)).w(d).h(d).rounded(d / 2)
+          .border_2().border_color(AMBER).opacity(Math.max(0, (1 - c) * 0.85)));
+      }
+    } else if (mode === "active") {
+      const c = ((now / 1800 + phase) % 1);
+      const r = 4 + 9 * easeOutCubic(c);
+      const d = Math.round(r * 2);
+      els.push(div().absolute().left(Math.round(px - r)).top(Math.round(py - r)).w(d).h(d).rounded(d / 2)
+        .border_1().border_color(color).opacity(Math.max(0, (1 - c) * 0.78)));
+    } else if (mode === "idle") {
+      const c = ((now / 2800 + phase) % 1);
+      const r = 3.5 + 6 * easeOutCubic(c);
+      const d = Math.round(r * 2);
+      els.push(div().absolute().left(Math.round(px - r)).top(Math.round(py - r)).w(d).h(d).rounded(d / 2)
+        .border_1().border_color(color).opacity(Math.max(0, (1 - c) * 0.45)));
     }
+
+    // Message send/receive burst ripple
+    if (burstP != null && burstP >= 0 && burstP <= 1) {
+      const bColor = burstColor ?? color;
+      const r1 = 5 + 14 * easeOutCubic(burstP);
+      const d1 = Math.round(r1 * 2);
+      els.push(div().absolute().left(Math.round(px - r1)).top(Math.round(py - r1)).w(d1).h(d1).rounded(d1 / 2)
+        .border_2().border_color(bColor).opacity(Math.max(0, (1 - burstP) * 0.92)));
+      if (burstP > 0.16) {
+        const sub = (burstP - 0.16) / 0.84;
+        const r2 = 4 + 11 * easeOutCubic(sub);
+        const d2 = Math.round(r2 * 2);
+        els.push(div().absolute().left(Math.round(px - r2)).top(Math.round(py - r2)).w(d2).h(d2).rounded(d2 / 2)
+          .border_1().border_color(bColor).opacity(Math.max(0, (1 - sub) * 0.65)));
+      }
+    }
+
+    // Port core
+    const enlarged = burstP != null && burstP >= 0 && burstP < 0.7;
+    const core = enlarged ? 10 : 8;
+    const coreColor = enlarged && burstColor ? burstColor : color;
+    els.push(div().absolute().left(Math.round(px - core / 2)).top(Math.round(py - core / 2))
+      .w(core).h(core).rounded(core / 2).bg(coreColor).border_2().border_color(cutoutBg));
     return els;
   }
 
-  graph(t, b, posts, live) {
+  arrowHead(tipX, tipY, ux, uy, color) {
+    const px = -uy, py = ux, h = 10, w = 5;
+    const poly = PathBuilder.fill().add_polygon([
+      [tipX, tipY],
+      [tipX - ux * h + px * w, tipY - uy * h + py * w],
+      [tipX - ux * h - px * w, tipY - uy * h - py * w],
+    ], true).build();
+    return paint(poly, color);
+  }
+
+  // Animated comet packet + glowing trail + arrival arrow along a route polyline.
+  renderMessageAnim(route, color, elapsed, flyingNow, now) {
+    const els = [];
+    const { pts } = route;
+    if (!pts || pts.length < 2) return els;
+    const { cum, total } = measurePolyline(pts);
+
+    if (flyingNow && elapsed < FLIGHT_MS) {
+      const raw = Math.max(0, Math.min(1, elapsed / FLIGHT_MS));
+      const head = easeInOutCubic(raw);
+
+      // Subtle guide track for the full route
+      const fullPath = polylinePath(pts, 2, route.isPeer ? [5, 4] : null);
+      if (fullPath) els.push(paint(fullPath, color, 0.25));
+
+      // Glowing progressive beam from start to comet head
+      const beamPts = slicePolyline(pts, cum, total, 0, head);
+      const glow = polylinePath(beamPts, 7, null);
+      const beam = polylinePath(beamPts, 2.6, null);
+      if (glow) els.push(paint(glow, color, 0.22));
+      if (beam) els.push(paint(beam, color, 0.95));
+
+      // Comet trailing sparks
+      const tails = [
+        { back: 0.045, size: 7, alpha: 0.72 },
+        { back: 0.09, size: 5.5, alpha: 0.48 },
+        { back: 0.135, size: 4, alpha: 0.28 },
+        { back: 0.18, size: 3, alpha: 0.14 },
+      ];
+      for (const tr of tails) {
+        const pos = head - tr.back;
+        if (pos <= 0.01) continue;
+        const p = pointAt(pts, cum, total, pos);
+        const s = Math.round(tr.size);
+        els.push(div().absolute().left(Math.round(p.x - s / 2)).top(Math.round(p.y - s / 2))
+          .w(s).h(s).rounded(s / 2).bg(color).opacity(tr.alpha));
+      }
+
+      // Comet head with outer halo + bright white core
+      const hp = pointAt(pts, cum, total, head);
+      els.push(div().absolute().left(Math.round(hp.x - 10)).top(Math.round(hp.y - 10))
+        .w(20).h(20).rounded(10).bg(color).opacity(0.28));
+      els.push(div().absolute().left(Math.round(hp.x - 5.5)).top(Math.round(hp.y - 5.5))
+        .w(11).h(11).rounded(6).bg(color).border_1().border_color("#FFFFFF").shadow_sm());
+      els.push(div().absolute().left(Math.round(hp.x - 2)).top(Math.round(hp.y - 2))
+        .w(4).h(4).rounded(2).bg("#FFFFFF"));
+      return els;
+    }
+
+    // Arrived & staying highlighted (with directional arrow + subtle continuous flow pulse)
+    const glow = polylinePath(pts, 6, null);
+    const line = polylinePath(pts, 2.4, null);
+    if (glow) els.push(paint(glow, color, 0.16));
+    if (line) els.push(paint(line, color, 0.92));
+
+    // Directional arrowhead positioned right before the destination port
+    const tipT = Math.max(0.05, 1 - 5 / total);
+    const tip = pointAt(pts, cum, total, tipT);
+    els.push(this.arrowHead(tip.x, tip.y, tip.ux, tip.uy, color));
+
+    // Subtle traveling spark along the active route to indicate live direction
+    const flowT = (now % 1800) / 1800;
+    const fp = pointAt(pts, cum, total, flowT);
+    const fade = Math.sin(flowT * Math.PI);
+    els.push(div().absolute().left(Math.round(fp.x - 4)).top(Math.round(fp.y - 4))
+      .w(8).h(8).rounded(4).bg(color).opacity(0.85 * fade));
+    els.push(div().absolute().left(Math.round(fp.x - 1.5)).top(Math.round(fp.y - 1.5))
+      .w(3).h(3).rounded(2).bg("#FFFFFF").opacity(0.9 * fade));
+    return els;
+  }
+
+  graph(t, b, posts, live, dark) {
     const members = b?.members ?? {};
     const names = ordered(members);
-    const ghosts = Math.max(0, 3 - names.length); // empty seats until the usual three have joined
-    const g = geometry(this.width, names.length + ghosts);
-    const pos = { [LEAD]: [g.cx, g.cy] };
-    names.slice(0, g.slots.length).forEach((n, i) => { pos[n] = [g.cx + g.slots[i][0], g.cy + g.slots[i][1]]; });
+    const ghosts = Math.max(0, 3 - names.length);
+    const layout = treeLayout(this.width, names.length + ghosts);
+    const nodeMap = { [LEAD]: layout.root };
+    names.slice(0, layout.slots.length).forEach((n, i) => { nodeMap[n] = layout.slots[i]; });
+
     const prog = progress(members, posts);
     const replay = this.cursor != null;
-    const hive = this.mode === "hive";
+    const graphMode = this.mode === "graph";
     const last = posts[posts.length - 1];
     const now = Date.now();
-    const flown = this.flight && last && this.flight.seq === last.seq ? Math.min(1, (now - this.flight.start) / FLIGHT_MS) : 1;
-    const fresh = !!last && (replay || now - ms(last.at) < FRESH_MS || flown < 1);
-    const to = last ? named(last, members).filter((n) => pos[n] && n !== last.from) : [];
-    const lit = new Set(fresh && hive ? [last.from, ...(flown >= 1 ? to : [])] : []);
+    const isTrackedFlight = !!(this.flight && last && this.flight.seq === last.seq);
+    const elapsed = isTrackedFlight ? Math.max(0, now - this.flight.start) : FLIGHT_MS + ARRIVAL_MS + 1;
+    const flyingNow = isTrackedFlight && elapsed < FLIGHT_MS;
+    const arrivalP = isTrackedFlight && elapsed >= FLIGHT_MS && elapsed <= FLIGHT_MS + ARRIVAL_MS
+      ? (elapsed - FLIGHT_MS) / ARRIVAL_MS
+      : null;
+    const sendBurstP = isTrackedFlight && elapsed < FLIGHT_MS * 0.55
+      ? elapsed / (FLIGHT_MS * 0.55)
+      : null;
+
+    const fresh = !!last && (replay || now - ms(last.at) < FRESH_MS || flyingNow || arrivalP != null);
+    const to = last ? named(last, members).filter((n) => nodeMap[n] && n !== last.from) : [];
+    const activeMsgColor = last
+      ? (last.done ? GREEN : (VENDOR[members[last.from]?.agent] ?? BLUE))
+      : BLUE;
+    const litColorOf = (n) => {
+      if (!graphMode || !fresh || !last) return null;
+      if (n === last.from) return activeMsgColor;
+      if (!flyingNow && to.includes(n)) return activeMsgColor;
+      return null;
+    };
     const stateOf = (n) => (replay ? (prog[n]?.open > 0 ? "working" : "idle") : this.liveState(members[n], live));
 
-    const edges = [];
-    if (!hive) {
+    const canvasBg = t.surface ?? t.background ?? (dark ? "#14171C" : "#F5F7FA");
+    const treeLineColor = dark ? "#3A4252" : "#CBD3DF";
+    const ghostLineColor = dark ? "#2E3442" : "#D9E0EA";
+
+    // Layer 1: base tree lines (or mentions edges)
+    const baseEdges = [];
+    const topOverlays = [];
+    const peerPorts = new Set(); // members needing their secondary port shown for peer messages
+
+    if (graphMode) {
+      for (let i = 0; i < layout.slots.length; i++) {
+        const isGhost = i >= names.length || !members[LEAD];
+        const route = treeRoute(layout, layout.slots[i]);
+        const path = polylinePath(route.pts, isGhost ? 1.5 : 2, isGhost ? [5, 4] : null);
+        if (path) baseEdges.push(paint(path, isGhost ? ghostLineColor : treeLineColor, isGhost ? 0.85 : 1));
+      }
+      if (fresh && nodeMap[last.from]) {
+        for (const target of to) {
+          const route = messageRoute(layout, last.from, target, nodeMap);
+          if (!route) continue;
+          if (route.isPeer) {
+            peerPorts.add(last.from);
+            peerPorts.add(target);
+          }
+          topOverlays.push(...this.renderMessageAnim(route, activeMsgColor, elapsed, flyingNow, now));
+        }
+      }
+    } else {
+      // Mentions mode: aggregate counts along clean tree/curved routes
       const pairs = new Map();
       for (const p of posts) for (const n of named(p, members)) {
-        if (!pos[p.from] || !pos[n] || n === p.from) continue;
+        if (!nodeMap[p.from] || !nodeMap[n] || n === p.from) continue;
         const k = [p.from, n].sort().join("|");
         pairs.set(k, (pairs.get(k) ?? 0) + 1);
       }
       for (const [k, c] of pairs) {
         const [a, z] = k.split("|");
-        edges.push(...this.line(g, pos[a], pos[z], "#9AA4B2", 1 + Math.min(5, Math.log2(c + 1)), false));
-        const mx = (pos[a][0] + pos[z][0]) / 2, my = (pos[a][1] + pos[z][1]) / 2;
-        edges.push(div().absolute().left(Math.round(mx - 14)).top(Math.round(my - 10)).w(28).h(20).rounded(10).bg("#FFFFFF")
-          .border_1().border_color("#9AA4B2").flex().items_center().justify_center()
-          .text_size(11).text_color(t.foreground).child(String(c)));
-      }
-    } else if (fresh && pos[last.from]) {
-      const color = VENDOR[members[last.from]?.agent] ?? BLUE;
-      for (const n of to) {
-        if (flown < 1) {
-          const k = ease(flown);
-          edges.push(...this.line(g, pos[last.from], pos[n], BLUE, 2.5, false, k));
-          const e = this.ends(g, pos[last.from], pos[n]);
-          const x = e.ax + (e.bx - e.ax) * k, y = e.ay + (e.by - e.ay) * k;
-          edges.push(div().absolute().left(Math.round(x - 7)).top(Math.round(y - 7)).w(14).h(14).rounded(7)
-            .bg(color).border_2().border_color("#FFFFFF").shadow_sm());
-        } else {
-          edges.push(...this.line(g, pos[last.from], pos[n], BLUE, 2.5, true));
+        const route = messageRoute(layout, a, z, nodeMap);
+        if (!route) continue;
+        if (route.isPeer) {
+          peerPorts.add(a);
+          peerPorts.add(z);
         }
+        const width = 1.5 + Math.min(4.5, Math.log2(c + 1));
+        const path = polylinePath(route.pts, width, null);
+        if (path) baseEdges.push(paint(path, dark ? "#6E7A8E" : "#9AA4B2", 0.85));
+        const { cum, total } = measurePolyline(route.pts);
+        const mid = pointAt(route.pts, cum, total, route.isPeer ? 0.5 : 0.72);
+        topOverlays.push(
+          div().absolute().left(Math.round(mid.x - 14)).top(Math.round(mid.y - 10)).w(28).h(20).rounded(10)
+            .bg(dark ? (t.raised ?? "#222730") : "#FFFFFF")
+            .border_1().border_color(dark ? "#5A6578" : "#9AA4B2")
+            .flex().items_center().justify_center()
+            .text_size(11).font_semibold().text_color(t.foreground).child(String(c)),
+        );
       }
     }
 
+    // Layer 2: rounded-rectangle node cards
     const total = names.reduce((s, n) => s + (prog[n]?.given ?? 0), 0);
     const settled = names.reduce((s, n) => s + (prog[n]?.settled ?? 0), 0);
     const closed = closedRun(posts);
-    const plain = { fill: "#FFFFFF", border: GREY, width: 1.5 };
-    const hexes = [];
+    const cards = [];
     const cap = members[LEAD];
     if (cap) {
-      const look = !hive ? plain : this.look(closed ? "idle" : stateOf(LEAD), closed, lit.has(LEAD));
-      hexes.push(this.hexagon(g, "hx-lead", g.cx, g.cy, look, hive && total ? settled / total : 0, [
-        this.icon(cap.agent, 36),
-        div().h(3),
-        div().text_size(14.5).font_semibold().text_color(t.foreground).child("PM"),
-        ...(cap.model ? [div().text_size(11.5).text_color(t.muted).child(cap.model)] : []),
-        div().text_size(12).text_color(closed ? GREEN : t.muted).when(closed, (el) => el.font_semibold())
-          .child(closed ? `收工 · ${settled}/${total}` : total ? `${settled}/${total} 完成` : "開工中"),
-      ]));
+      const leadState = closed ? "idle" : stateOf(LEAD);
+      const look = !graphMode
+        ? this.cardPalette(t, dark, "idle", false, null)
+        : this.cardPalette(t, dark, leadState, closed, litColorOf(LEAD));
+      cards.push(this.nodeCard(
+        "nd-lead",
+        layout.root,
+        look,
+        graphMode && total ? settled / total : 0,
+        this.pmBody(t, cap, leadState, settled, total, closed, dark),
+        cap.terminal ? () => this.goTo(cap.terminal) : null,
+        dark,
+        t,
+      ));
+    } else {
+      cards.push(this.ghostCard("nd-wait-lead", layout.root, "等 PM 开工", dark, t));
     }
+
     for (const n of names) {
-      if (!pos[n]) continue;
+      const node = nodeMap[n];
+      if (!node) continue;
       const st = stateOf(n), pg = prog[n];
       const complete = pg.given > 0 && pg.open === 0 && st !== "working";
-      const look = !hive ? plain : this.look(st, complete, lit.has(n));
-      hexes.push(this.hexagon(g, `hx-${n}`, pos[n][0], pos[n][1], look, hive && pg.given ? pg.settled / pg.given : 0,
-        this.memberBody(t, members, n, pg, st)));
+      const look = !graphMode
+        ? this.cardPalette(t, dark, "idle", false, null)
+        : this.cardPalette(t, dark, st, complete, litColorOf(n));
+      cards.push(this.nodeCard(
+        `nd-${n}`,
+        node,
+        look,
+        graphMode && pg.given ? pg.settled / pg.given : 0,
+        this.memberBody(t, members, n, pg, st, dark),
+        members[n]?.terminal ? () => this.goTo(members[n].terminal) : null,
+        dark,
+        t,
+      ));
     }
-    const ghost = { fill: "#FAFAFA", border: GREY, width: 1.5, dash: [4, 4] };
-    const seat = (key, x, y, text) => this.hexagon(g, key, x, y, ghost, 0, [div().text_size(12).text_color(t.dim).child(text)]);
-    if (!cap) hexes.push(seat("hx-wait-lead", g.cx, g.cy, "等 PM 開工"));
-    for (let i = names.length; i < names.length + ghosts && i < g.slots.length; i++) {
-      hexes.push(seat(`hx-seat-${i}`, g.cx + g.slots[i][0], g.cy + g.slots[i][1], "等成員加入"));
+    for (let i = names.length; i < names.length + ghosts && i < layout.slots.length; i++) {
+      cards.push(this.ghostCard(`nd-seat-${i}`, layout.slots[i], "等成员加入", dark, t));
     }
-    const canvas = div().relative().w(g.w).h(g.h).flex_none().children(hexes).children(edges);
+
+    // Layer 3: animated connection ports
+    const ports = [];
+    const leadPortPos = layout.root.trunkOut;
+    const leadSt = cap ? (closed ? "idle" : stateOf(LEAD)) : "ghost";
+    const leadPortColor = cap
+      ? (leadSt === "blocked" ? AMBER : closed ? GREEN : (VENDOR[cap.agent] ?? LIVE))
+      : (dark ? "#545E70" : "#B0BAC8");
+    const leadPortMode = !cap ? "idle" : leadSt === "blocked" ? "urgent" : closed ? "idle" : "active";
+    const leadBurst = graphMode && last
+      ? (last.from === LEAD ? sendBurstP : to.includes(LEAD) ? arrivalP : null)
+      : null;
+    ports.push(...this.portDot(leadPortPos[0], leadPortPos[1], leadPortColor, canvasBg, now, 0, leadPortMode, leadBurst, activeMsgColor));
+
+    const idleRightColor = dark ? "#4B5568" : "#B8C2D0";
+    for (let i = 0; i < layout.slots.length; i++) {
+      const node = layout.slots[i];
+      const inPort = node.leftPort;
+      if (i < names.length) {
+        const n = names[i];
+        const st = stateOf(n), pg = prog[n];
+        const complete = pg.given > 0 && pg.open === 0 && st !== "working";
+        const pColor = st === "blocked" ? AMBER
+          : st === "working" ? (VENDOR[members[n]?.agent] ?? BLUE)
+          : complete ? GREEN
+          : st === "killed" || st === "gone" ? GREY
+          : (VENDOR[members[n]?.agent] ?? LIVE);
+        const pMode = st === "blocked" ? "urgent" : (st === "working" || st === "live") ? "active" : "idle";
+        const isTreeSender = graphMode && last && last.from === n && to.includes(LEAD);
+        const isTreeReceiver = graphMode && last && last.from === LEAD && to.includes(n);
+        const burst = isTreeSender ? sendBurstP : isTreeReceiver ? arrivalP : null;
+        ports.push(...this.portDot(inPort[0], inPort[1], pColor, canvasBg, now, (i + 1) * 0.27, pMode, burst, activeMsgColor));
+
+        // Right-side peer message port: subtle idle terminal normally, lights up + bursts when active
+        const rightPort = node.rightPort;
+        if (peerPorts.has(n)) {
+          const isPeerSender = graphMode && last && last.from === n && to.some((x) => x !== LEAD);
+          const isPeerReceiver = graphMode && last && last.from !== LEAD && to.includes(n);
+          const peerBurst = isPeerSender ? sendBurstP : isPeerReceiver ? arrivalP : null;
+          ports.push(...this.portDot(rightPort[0], rightPort[1], activeMsgColor, canvasBg, now, (i + 1) * 0.41, "active", peerBurst, activeMsgColor));
+        } else {
+          ports.push(...this.portDot(rightPort[0], rightPort[1], idleRightColor, canvasBg, now, (i + 1) * 0.41, "idle", null, null));
+        }
+      } else {
+        const gColor = dark ? "#4A5263" : "#BCC5D2";
+        ports.push(...this.portDot(inPort[0], inPort[1], gColor, canvasBg, now, (i + 1) * 0.31, "idle", null, null));
+      }
+    }
+
+    const canvas = div().relative().w(layout.w).h(layout.h).flex_none()
+      .children(baseEdges)
+      .children(cards)
+      .children(ports)
+      .children(topOverlays);
 
     const swatch = (color, dash) => div().relative().w(20).h(4)
       .child(paint((dash ? PathBuilder.stroke(2.5).dash_array(dash) : PathBuilder.stroke(2.5)).move_to(0, 2).line_to(20, 2).build(), color));
     const legend = h_flex().gap(16).items_center().px(18).pt(10).pb(16)
-      .child(h_flex().gap(6).items_center().child(swatch(GREEN)).child(div().text_size(12).text_color(t.muted).child("任務進度")))
-      .child(h_flex().gap(6).items_center().child(swatch(BLUE)).child(div().text_size(12).text_color(t.muted).child("剛送出的訊息")))
-      .child(h_flex().gap(6).items_center().child(swatch(AMBER, [5, 4])).child(div().text_size(12).text_color(t.muted).child("等你處理")));
+      .child(h_flex().gap(6).items_center().child(swatch(GREEN)).child(div().text_size(12).text_color(t.muted).child("任务进度")))
+      .child(h_flex().gap(6).items_center().child(swatch(BLUE)).child(div().text_size(12).text_color(t.muted).child("刚发出的消息")))
+      .child(h_flex().gap(6).items_center().child(swatch(AMBER, [5, 4])).child(div().text_size(12).text_color(t.muted).child("等你处理")));
 
     return v_flex().id("graph").flex_1().min_h(0).overflow_y_scrollbar()
       .child(this.replayBar(t, b, members))
-      .child(h_flex().justify_center().pt(10).pb(2).child(canvas))
-      .child(this.feed(t, members, posts, this.banner ? 2 : 3))
-      .when(hive, (el) => el.child(legend));
+      .child(h_flex().justify_center().pt(8).pb(2).child(canvas))
+      .child(this.feed(t, members, posts, this.banner ? 2 : 3, dark))
+      .when(graphMode, (el) => el.child(legend));
   }
 
-  // The last few posts, newest first, with a bar in the sender's colour.
-  feed(t, members, posts, rows = 3) {
+  // The last few posts, newest first, with a bar in the sender's colour. Click one to replay its flight animation.
+  feed(t, members, posts, rows = 3, dark = false) {
     const recent = posts.slice(-rows).reverse();
-    if (!recent.length) return div().px(18).pt(10).text_size(12.5).text_color(t.dim).child("PM 開工後，對話會出現在這裡。");
+    if (!recent.length) return div().px(18).pt(10).text_size(12.5).text_color(t.dim).child("PM 开工后，对话会出现在这里。");
+    const doneBg = dark ? GREEN_DARK_FILL : GREEN_FILL;
     return v_flex().px(16).pt(8).gap(6)
-      .child(div().px(2).text_size(12).text_color(t.muted).child("最新對話"))
+      .child(div().px(2).text_size(12).text_color(t.muted).child("最新对话"))
       .children(recent.map((p, i) => {
         const color = VENDOR[members[p.from]?.agent] ?? GREY;
         const to = (p.to ?? []).map((n) => roleOf(members, n)).join("、") || "大家";
         return h_flex().id(`feed-${p.seq}`).gap(10).items_center().px(10).py(8).rounded(9).bg(t.background)
-          .border_1().border_color(p.done ? GREEN : t.border).opacity(i === 0 ? 1 : 0.7)
+          .border_1().border_color(p.done ? GREEN : t.border).opacity(i === 0 ? 1 : 0.72)
+          .cursor_pointer().hover((s) => s.bg(t.hover))
+          .on_click((_, cx) => this.replayPost(p.seq, cx))
           .child(div().w(3).h(32).rounded(2).bg(color).flex_none())
           .child(v_flex().flex_1().min_w(0).gap(2)
             .child(h_flex().gap(6).items_center()
@@ -471,7 +1014,7 @@ export default class SwarmBoard extends View {
               .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(roleOf(members, p.from)))
               .child(div().text_size(12).text_color(t.dim).child("→"))
               .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(to))
-              .when(!!p.done, (el) => el.child(div().px(6).rounded(5).bg(GREEN_FILL).text_color(GREEN).text_size(11).font_semibold().child("完成")))
+              .when(!!p.done, (el) => el.child(div().px(6).rounded(5).bg(doneBg).text_color(GREEN).text_size(11).font_semibold().child("完成")))
               .child(div().text_size(11.5).text_color(t.dim).child(clock(p.at))))
             .child(div().truncate().text_size(12.5).text_color(t.foreground).child(strip(p.text))));
       }));
@@ -507,7 +1050,7 @@ export default class SwarmBoard extends View {
     return v_flex().px(18).pt(12).gap(6)
       .child(h_flex().gap(3).items_center()
         .child(btn("first", "⏮", (_, cx) => this.seek(0, cx)))
-        .child(btn("prev", "◀", (_, cx) => this.seek(at - 1, cx)))
+        .child(btn("prev", "◀", (_, cx) => this.seek(at - 1, cx, true)))
         .child(btn("play", this.playing ? "⏸" : "▶", (_, cx) => {
           if (this.playing) this.playing = false;
           else { if (this.cursor == null) this.cursor = 0; this.playing = true; }
@@ -516,26 +1059,27 @@ export default class SwarmBoard extends View {
         }, true))
         .child(btn("next", "▶", (_, cx) => this.seek(at + 1, cx, true)))
         .child(div().w(8))
-        .child(div().text_size(13).font_semibold().text_color(t.foreground).child(this.cursor == null ? `${n} 則貼文` : `第 ${at} / ${n} 則`))
+        .child(div().text_size(13).font_semibold().text_color(t.foreground).child(this.cursor == null ? `${n} 则贴文` : `第 ${at} / ${n} 则`))
         .child(div().flex_1())
-        .child(div().text_size(12.5).text_color(t.muted).child(first ? `歷時 ${span(ms(first.at), end)}` : "")))
+        .child(div().text_size(12.5).text_color(t.muted).child(first ? `历时 ${span(ms(first.at), end)}` : "")))
       .child(ticks)
       .child(slider)
       .child(h_flex().gap(6).items_center()
         .child(h_flex().p(3).gap(2).rounded(9).bg(t.hover)
-          .child(chip("m-hive", "蜂巢", this.mode === "hive", (_, cx) => { this.mode = "hive"; cx.notify(); }))
-          .child(chip("m-mentions", "點名", this.mode === "mentions", (_, cx) => { this.mode = "mentions"; cx.notify(); })))
+          .child(chip("m-graph", "关系图", this.mode === "graph", (_, cx) => { this.mode = "graph"; cx.notify(); }))
+          .child(chip("m-mentions", "点名", this.mode === "mentions", (_, cx) => { this.mode = "mentions"; cx.notify(); })))
         .child(div().flex_1())
-        .child(chip("pacing", this.pacing === "even" ? "平均間隔" : "照實際時間", false, (_, cx) => { this.pacing = this.pacing === "even" ? "real" : "even"; cx.notify(); }))
+        .child(chip("pacing", this.pacing === "even" ? "平均间隔" : "照实际时间", false, (_, cx) => { this.pacing = this.pacing === "even" ? "real" : "even"; cx.notify(); }))
         .child(chip("speed", `${this.speed}×`, false, (_, cx) => { this.speed = this.speed >= 4 ? 1 : this.speed * 2; cx.notify(); })));
   }
 
   // ---- other tabs ----
 
-  postCard(t, p, members) {
+  postCard(t, p, members, dark) {
     const from = members[p.from];
     const to = (p.to ?? []).map((n) => roleOf(members, n)).join("、") || "大家";
     const text = strip(p.text);
+    const doneBg = dark ? GREEN_DARK_FILL : GREEN_FILL;
     return v_flex().id(`p-${p.seq}`).w_full().p(12).gap(6).rounded(10).bg(t.background)
       .border_1().border_color(p.done ? GREEN : t.border)
       .child(h_flex().gap(8).items_center()
@@ -543,19 +1087,19 @@ export default class SwarmBoard extends View {
         .child(div().text_size(13).font_semibold().text_color(t.foreground).child(roleOf(members, p.from)))
         .child(div().text_size(12).text_color(t.dim).child("→"))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.muted).child(to))
-        .when(!!p.done, (el) => el.child(div().px(7).py(1).rounded(5).bg(GREEN_FILL).text_color(GREEN).text_size(11.5).font_semibold().child("完成")))
+        .when(!!p.done, (el) => el.child(div().px(7).py(1).rounded(5).bg(doneBg).text_color(GREEN).text_size(11.5).font_semibold().child("完成")))
         .child(div().text_size(12).text_color(t.dim).child(`#${p.seq} ${clock(p.at)}`)))
       .child(div().text_size(13).line_height("20px").text_color(t.foreground).child(text.slice(0, 420) + (text.length > 420 ? "…" : "")));
   }
 
-  boardTab(t, b, posts) {
+  boardTab(t, b, posts, dark) {
     const members = b?.members ?? {};
-    if (!posts.length) return div().p(20).text_size(13).text_color(t.dim).child("PM 開工後，貼文會出現在這裡。");
+    if (!posts.length) return div().p(20).text_size(13).text_color(t.dim).child("PM 开工后，贴文会出现在这里。");
     return v_flex().id("posts").flex_1().min_h(0).p(16).gap(10).overflow_y_scrollbar()
-      .children([...posts].reverse().map((p) => this.postCard(t, p, members)));
+      .children([...posts].reverse().map((p) => this.postCard(t, p, members, dark)));
   }
 
-  membersTab(t, b, posts, live) {
+  membersTab(t, b, posts, live, dark) {
     const members = b?.members ?? {};
     const prog = progress(members, posts);
     const card = (n) => {
@@ -563,6 +1107,11 @@ export default class SwarmBoard extends View {
       const st = this.liveState(m, live);
       const pg = prog[n];
       const pct = pg?.given ? pg.settled / pg.given : 0;
+      const pillBg = st === "blocked"
+        ? (dark ? AMBER_DARK_FILL : AMBER_FILL)
+        : st === "working"
+          ? (dark ? "#1B2A42" : "#EFF4FC")
+          : (dark ? "#262B35" : "#F2F3F5");
       return v_flex().id(`mem-${n}`).p(14).gap(8).rounded(10).bg(t.background).border_1().border_color(st === "blocked" ? AMBER : t.border)
         .when(!!m.terminal, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
         .on_click(() => this.goTo(m.terminal))
@@ -572,19 +1121,19 @@ export default class SwarmBoard extends View {
             .child(div().text_size(14).font_semibold().text_color(t.foreground).child(`${roleOf(members, n)}　${n}`))
             .child(div().text_size(12).text_color(t.muted).child([VENDOR_NAME[m.agent] ?? m.agent, m.model, m.terminal].filter(Boolean).join(" · "))))
           .child(div().px(8).py(2).rounded(6).text_size(12)
-            .bg(st === "blocked" ? AMBER_FILL : st === "working" ? "#EFF4FC" : "#F2F3F5")
+            .bg(pillBg)
             .text_color(st === "blocked" ? AMBER : st === "working" ? BLUE : t.muted)
             .child(STATE[st] ?? st)))
         .when(n !== LEAD, (el) => el
           .child(h_flex().w_full().h(4).rounded(2).bg(t.border)
             .child(div().h_full().rounded(2).bg(GREEN).flex_grow(pct)).child(div().h_full().flex_grow(1 - pct)))
-          .child(div().text_size(12).text_color(t.dim).child(`任務 ${pg?.settled ?? 0}/${pg?.given ?? 0} 完成 · 貼文 ${pg?.posts ?? 0} 則`)));
+          .child(div().text_size(12).text_color(t.dim).child(`任务 ${pg?.settled ?? 0}/${pg?.given ?? 0} 完成 · 贴文 ${pg?.posts ?? 0} 则`)));
     };
     const order = [...(members[LEAD] ? [LEAD] : []), ...ordered(members)];
     return v_flex().id("members").flex_1().min_h(0).p(16).gap(10).overflow_y_scrollbar().children(order.map(card));
   }
 
-  overviewTab(t, b, posts) {
+  overviewTab(t, b, posts, dark) {
     const members = b?.members ?? {};
     const prog = progress(members, posts);
     const names = ordered(members);
@@ -596,37 +1145,38 @@ export default class SwarmBoard extends View {
       .child(div().text_size(18).font_semibold().text_color(t.foreground).child(value));
     return v_flex().id("overview").flex_1().min_h(0).p(16).gap(12).overflow_y_scrollbar()
       .child(h_flex().gap(8)
-        .child(stat("貼文", String(posts.length)))
-        .child(stat("任務", `${settled}/${total}`))
-        .child(stat("歷時", first ? span(ms(first.at), this.cursor == null && !closedRun(posts) ? Date.now() : ms(last.at)) : "—")))
+        .child(stat("贴文", String(posts.length)))
+        .child(stat("任务", `${settled}/${total}`))
+        .child(stat("历时", first ? span(ms(first.at), this.cursor == null && !closedRun(posts) ? Date.now() : ms(last.at)) : "—")))
       .child(v_flex().p(14).gap(10).rounded(10).bg(t.background).border_1().border_color(t.border).children(names.map((n) => {
         const pg = prog[n], pct = pg.given ? pg.settled / pg.given : 0;
         return h_flex().gap(10).items_center()
           .child(this.icon(members[n].agent, 18))
-          .child(div().w(40).text_size(13).font_semibold().text_color(t.foreground).child(roleOf(members, n)))
+          .child(div().w(68).truncate().text_size(13).font_semibold().text_color(t.foreground).child(roleOf(members, n)))
           .child(h_flex().flex_1().h(5).rounded(3).bg(t.border)
             .child(div().h_full().rounded(3).bg(GREEN).flex_grow(pct)).child(div().h_full().flex_grow(1 - pct)))
           .child(div().w(36).text_size(12.5).text_color(t.muted).child(`${pg.settled}/${pg.given}`));
       })))
-      .when(!!last, (el) => el.child(div().text_size(12.5).text_color(t.muted).child("最新")).child(this.postCard(t, last, members)));
+      .when(!!last, (el) => el.child(div().text_size(12.5).text_color(t.muted).child("最新")).child(this.postCard(t, last, members, dark)));
   }
 
   render() {
     const t = theme();
+    const dark = isDarkHex(t.surface ?? t.background) || window.appearance() === "dark";
     const b = this.board;
     const members = b?.members ?? {};
     const live = new Map(terminals().map((x) => [x.address, x]));
     for (const m of Object.values(members)) this.liveState(m, live);
     const all = b?.posts ?? [];
     const posts = this.cursor == null ? all : all.slice(0, this.cursor);
-    const banner = this.waiting(t, members, live);
+    const banner = this.waiting(t, members, live, dark);
     this.banner = !!banner;
     let body;
-    if (this.error) body = div().p(20).text_size(13).text_color(AMBER).child(`讀不到看板：${this.error}`);
-    else if (this.tab === "board") body = this.boardTab(t, b, posts);
-    else if (this.tab === "members") body = this.membersTab(t, b, posts, live);
-    else if (this.tab === "overview") body = this.overviewTab(t, b, posts);
-    else body = this.graph(t, b, posts, live);
+    if (this.error) body = div().p(20).text_size(13).text_color(AMBER).child(`读不到看板：${this.error}`);
+    else if (this.tab === "board") body = this.boardTab(t, b, posts, dark);
+    else if (this.tab === "members") body = this.membersTab(t, b, posts, live, dark);
+    else if (this.tab === "overview") body = this.overviewTab(t, b, posts, dark);
+    else body = this.graph(t, b, posts, live, dark);
     return v_flex().id("swarm-root").size_full().bg(t.surface ?? t.background)
       .on_size_change((size, cx) => { if (Math.abs(size.width - this.width) > 1) { this.width = size.width; cx.notify(); } })
       .child(this.header(t, b))
