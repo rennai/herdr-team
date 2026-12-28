@@ -452,7 +452,7 @@ export default class SwarmBoard extends View {
     if (m.state === "killed") return "killed";
     const term = m.terminal ? live.get(m.terminal) : null;
     if (term?.program?.icon && !this.icons[m.agent]) this.icons[m.agent] = term.program;
-    return term ? (term.status || term.state) : m.terminal ? "gone" : "live";
+    return term ? (term.status || term.state) : m.terminal ? "gone" : (m.state || "live");
   }
 
   header(t, b) {

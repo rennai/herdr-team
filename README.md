@@ -1,100 +1,109 @@
 # herdr-swarm-kit
 
-[简体中文](README.zh-CN.md)
+基于 herdr-core（`hc`）共用看板的多工具软件开发团队模板。当前支持 **Codex**、**Antigravity（`agy`）** 和 **Pi**（第三方聚合开源大模型），适用于网站、移动应用、后端服务、桌面软件、自动化和基础设施任务。角色按工作职责组织，不绑定固定技术栈。
 
-A multi-tool software development team kit built around a shared board in herdr-core (`hc`). It supports **Codex**, **Antigravity (`agy`)**, and **Pi** (open-weight models via an aggregator) for web, mobile, backend, desktop, automation, and infrastructure work. Roles describe responsibilities and do not require a particular framework.
+> **说明**：移除了 Claude Code（无订阅），改用 Codex（`gpt-6.2-sol`）+ Pi（如 `glm-5.4`、`kimi-k3.1-pro`、`qwen4-max`、`deepseek-v4.1-flash`）+ Antigravity（`gemini-4-neon-high`，仅用于必须的真机浏览器/桌面验收）。
 
-> **Why Codex + agy + Pi?** This setup drops Claude Code (no subscription) and pairs Codex (`gpt-6.2-sol`), Pi (open-weight models such as `glm-5.4`, `kimi-k3.1-pro`, `qwen4-max`, `deepseek-v4.1-flash`), and Antigravity (`gemini-4-neon-high`, reserved for real browser/desktop verification).
+## 看板面板（Board panel）
 
-## Roles
+<p>
+  <img src="docs/swarm-board.png" width="24%" alt="全员收工态：PM 与四名成员卡片全部满格绿条，左侧树干显示层级关系">
+  <img src="docs/swarm-board-message.png" width="24%" alt="成员消息态：全栈工程师向代码审查与测试验收发送消息，右侧专属通道展示分层弧线与连接点波纹">
+  <img src="docs/swarm-board-approval.png" width="24%" alt="等待审批态：测试验收卡片为琥珀色虚线框，顶部显示审批提示条">
+  <img src="docs/swarm-board-empty.png" width="24%" alt="开工前空态：深色自适应的虚线圆角矩形树形空位">
+</p>
 
-| Role | Responsibility |
+从左到右：全员收工（`收工 4/4`、全部绿卡满进度）；成员间发消息（右侧专属通道分层弧线、箭头与连接点波纹动画）；成员等待人工审批（顶部「测试验收在等你同意」提示条与琥珀虚线卡片）；开工前空态。
+
+## 角色
+
+| 角色 | 用途 |
 |---|---|
-| `pm` | Plans the task, decides team size/roles/models autonomously without requiring the user to micromanage, assigns clear file boundaries, coordinates reviews/QA, and closes the run with `@all [done]`. |
-| `senior` | Technical lead for architecture decisions, data and API contracts, core modules, integration, migrations, and high-risk implementation. |
-| `engineer` | Implements assigned application features, including pages, components, services, validation, states, and relevant tests. |
-| `designer` | Defines user stories, interaction flows, acceptance scenarios, field examples, seed or test data, and product copy. |
-| `reviewer` | Reads code and project artifacts, runs relevant checks, and reports evidence-based findings without editing product code. |
-| `qa` | Runs acceptance flows and checks behavior, permissions, errors, responsive behavior, compatibility, and directly relevant performance risks. |
-| `visual` | Designs UI/UX/UE visuals, design-system details, and required image or icon assets. |
-| `architect` | Optional cross-system architecture support for boundaries, migrations, integration, and long-term technical decisions. |
+| `pm` | 读取目标与约束，**自主决定开团人数、角色和模型**（无需用户干预），拆分文件边界、转交审查/验收，最后发 `@all [done]` 收工 |
+| `senior` | 技术负责人，处理架构、数据与接口契约、核心模块、集成、迁移和高风险实现 |
+| `engineer` | 实现被分配的页面、组件、服务、校验、状态和相关测试 |
+| `designer` | 负责用户故事、交互流程、验收场景、字段示例、种子或测试数据和产品文案 |
+| `reviewer` | 只读代码和项目产物，运行检查并报告有证据的问题，不改产品代码 |
+| `qa` | 按验收标准跑完整流程，检查权限、错误、响应式、兼容性和直接相关的性能风险 |
+| `visual` | 负责 UI、UX、UE 视觉、设计系统和图片或图标资产 |
+| `architect` | 按需提供跨系统架构、迁移和集成支持 |
 
-Roles are a responsibility catalog, not a required headcount. The PM decides how many members to spawn and which CLI/model to assign based on task complexity and risk.
+角色是职责目录，不是必须凑齐的人数。
 
-## Requirements
+## 依赖环境
 
-- herdr-core and `hc`
-- Herdr desktop app (`herdr-app`) for the board panel
-- Python 3 (standard library only)
-- Signed-in Codex, `agy`, and Pi CLIs
+- herdr-core 和 `hc`
+- Herdr 桌面应用（`herdr-app`，看板面板用）
+- Python 3（仅标准库）
+- 已登录的 Codex、`agy` 和 Pi 命令行工具
 
-Verified model IDs and recommended uses are listed in [`swarm/MODELS.md`](swarm/MODELS.md). Confirm available IDs with `agy models`, `pi --list-models`, and `~/.codex/config.toml` after switching machines.
+已核对的模型 ID 与分工建议见 [`swarm/MODELS.md`](swarm/MODELS.md)。换环境后可用 `agy models`、`pi --list-models` 和 `~/.codex/config.toml` 重新确认。
 
-## Use from any project
+## 在任意项目里使用
 
-Link `swarm/swarm` onto your `PATH` (for example `~/.local/bin/swarm`), and install the `swarm-board` skill so any project session can spin up a swarm without referencing this repository manually:
+将 `swarm/swarm` 软链到 `PATH`（例如 `~/.local/bin/swarm`），并配合 `swarm-board` skill，即可在其他项目的会话里直接开团：
 
 ```sh
 ln -sfn "$(pwd)/swarm/swarm" ~/.local/bin/swarm
 ```
 
-The script resolves `RULES.md` and `roles/` from its real path, so the symlink works from any directory.
+脚本按自身真实路径定位 `RULES.md` 和 `roles/`，在任意目录调用都生效。
 
-## How the parts map
+## 机制对照
 
-| Swarm feature | How it is done here |
+| swarm 能力 | 本仓库实现方式 |
 |---|---|
-| Shared board | A herdr-core shared document (`swarm-board`, `doc.get` / `doc.set` over `hc connect`). Every write carries the version it read; if two members write at once, the later one retries after rereading, so nothing is overwritten |
-| `@name` wakes someone | `swarm post` types the post into each named member's terminal with `hc send` |
-| Waiting for a post | `swarm wait` subscribes to `hc events --doc swarm-board` (`--version V` wakes on any write; used by the panel) |
-| Who is busy, who is waiting | State reported by each CLI itself (OSC 7501), shown by `swarm status` and the Herdr sidebar |
-| Adding and removing members | `swarm add` (`hc run --bg`) / `swarm kill`. Optional `--model` and `--thinking` pick the model and reasoning level for that member |
-| Board view | Herdr mod `swarm/herdr-mod/swarm-board`, or `swarm watch` in any terminal without the mod |
+| 共用看板 | herdr-core 共享文档（`swarm-board`，经 `hc connect` 调 `doc.get` / `doc.set`）。每次写入带读到的版本号，并发冲突时重读重试，互不覆盖 |
+| `@名字` 唤醒 | `swarm post` 通过 `hc send` 将贴文打进被点名成员的终端 |
+| 等待新写入 | `swarm wait` 订阅 `hc events --doc swarm-board`（`--version V` 供看板面板在任意写入时重绘） |
+| 状态感知 | 各 CLI 上报的状态（OSC 7501），由 `swarm status` 与 Herdr 侧栏展示 |
+| 加减成员 | `swarm add`（`hc run --bg`）/ `swarm kill`，支持可选 `--model` 与 `--thinking` |
+| 看板视图 | Herdr Mod `swarm/herdr-mod/swarm-board`，不装 Mod 时也可用 `swarm watch` |
 
-## Commands
+## 常用命令
 
 ```sh
-swarm init --title "Implement profile editing" --agent codex [--model <model>]
-swarm add <name> --agent codex|agy|pi --role <role> [--model <model>] [--thinking <level>] "<brief>"
-swarm post "@pm [done] Profile API and page complete; files changed and tests passed"
+swarm init --title "实现账户资料编辑" --agent codex [--model <模型名>]
+swarm add <名字> --agent codex|agy|pi --role <角色> [--model <模型名>] [--thinking <级别>] "<任务简报>"
+swarm post "@pm [done] 已完成：改动文件 ...，测试命令与结果 ..."
 swarm read [--since N] [--last N] [--json]
 swarm wait [--since N] [--for NAME] [--timeout S] [--any]
 swarm status [--json]
-swarm watch        # live terminal board when you are not using the Herdr mod
-swarm kill <name>
-swarm reset        # clears the board (does not kill terminals)
+swarm watch        # 不装 Mod 时，可在终端里实时看看板
+swarm kill <名字>
+swarm reset        # 清空看板（不动终端）
 ```
 
-Key protocol rules (see [`swarm/RULES.md`](swarm/RULES.md)):
+核心协议（详见 [`swarm/RULES.md`](swarm/RULES.md)）：
 
-- Only a **leading** `@name` wakes that member via `hc send`. Mentions in the middle of a message do not wake anyone.
-- Finished work must start with `@pm [done]` so the board panel settles task progress; blockers use `@pm [blocked]`.
-- Members stop after posting instead of looping or running `sleep` / `swarm wait`.
-- Only the PM runs `swarm add` / `swarm kill`, and closes the run with `swarm post "@all [done] ..."`.
+- 只有贴文**开头**的 `@名字` 会通过 `hc send` 唤醒成员；正文里的 `@名字` 不会唤醒。
+- 完成工作必须发 `@pm [done]`（面板依赖 `[done]` 结算任务进度）；阻塞发 `@pm [blocked]`。
+- 发完贴文即结束本轮，禁止 `sleep` / 死循环 / 自行 `swarm wait` 轮询。
+- 只有 PM 能调用 `swarm add` / `swarm kill`；收工时由 PM 发 `swarm post "@all [done] ..."` 通知全员停止。
 
-`EXAMPLE.md` contains a framework-neutral full-stack task brief with EARS-style observable acceptance criteria.
+`EXAMPLE.md` 提供了一个与技术栈无关的 EARS 风格示例任务。
 
-## CLI notes under `hc`
+## 各 CLI 在 `hc` 下实测注意事项
 
-- **Codex**: runs with `codex --no-daemon -s workspace-write -c sandbox_workspace_write.network_access=true` (optional `-m <model>` and `-c model_reasoning_effort=<level>`). Without `network_access=true`, Codex's sandbox cannot reach `hc`. Its folder-trust prompt reports no status, so `swarm status` and `swarm watch` inspect the screen text to detect it.
-- **Antigravity** (`agy -i`): asks before trusting a folder or running board commands; messages arriving while busy are queued until the current turn finishes. Quota is limited, so reserve `agy` for real browser/desktop verification.
-- **Pi**: runs interactively (`pi --no-session` without `--print`), keeping the terminal alive so follow-up `@name` messages from `hc send` wake it normally. Supports `--model` and `--thinking`.
-- **Restarting an exited member**: an exited CLI remains listed on the board. Run `swarm kill <name>`, then `swarm add <name> ...` again.
+- **Codex**：以 `codex --no-daemon -s workspace-write -c sandbox_workspace_write.network_access=true` 启动（支持可选 `-m` 与 `-c model_reasoning_effort=<级别>`）。默认沙盒无法连通 `hc`，所以必须开启 `network_access=true`；信任目录弹窗不回报表状态，`swarm status` / `swarm watch` 会读取终端画面识别卡住。
+- **Antigravity**（`agy -i`）：信任目录和首次执行看板命令会请求审批；工作中收到的消息会排队等待当前轮结束。额度有限，只留给真实浏览器/桌面验收。
+- **Pi**：以交互式常驻会话启动（`pi --no-session`，**不使用 `--print`**），确保后续 `@名字` 唤醒可以持续多轮协作。支持 `--model` 与 `--thinking`。
+- **重新拉起已退出的成员**：已退出的成员仍保留在看板名单里，先 `swarm kill <名字>`，再重新 `swarm add`。
 
-## Install the board panel
+## 安装看板面板
 
-The board panel is a Herdr mod that lives in `~/.config/herdr-app/mods/swarm-board` with its own copy of `swarm/swarm`, `RULES.md`, `MODELS.md`, and `roles/`, so it runs independently of this repository's location.
+看板面板是 Herdr 全局 Mod，自带一份 `swarm/swarm`、`RULES.md`、`MODELS.md` 和 `roles/`，运行时不依赖本仓库路径。
 
-1. Copy the mod and link (recommended, avoids drift) or copy the runtime files:
+1. 拷贝 Mod 文件，并将运行时目录**软链**（推荐，防双副本漂移）或拷贝进去：
 
 ```sh
 MOD="$HOME/.config/herdr-app/mods/swarm-board"
 mkdir -p "$MOD"
 cp swarm/herdr-mod/swarm-board/main.js swarm/herdr-mod/swarm-board/mod.json "$MOD/"
-ln -sfn "$(pwd)/swarm" "$MOD/swarm"   # avoids dual-copy drift; if you move this repo, copy instead
+ln -sfn "$(pwd)/swarm" "$MOD/swarm"   # 避免双副本漂移；如需搬走仓库请改用下面的拷贝方案
 ```
 
-If you prefer a standalone copy that does not point back at this repository:
+如需完全脱离本仓库路径的独立副本：
 
 ```sh
 mkdir -p "$MOD/swarm"
@@ -103,43 +112,44 @@ cp -R swarm/roles "$MOD/swarm/"
 chmod +x "$MOD/swarm/swarm"
 ```
 
-2. Validate the mod:
+2. 校验加载：
 
 ```sh
 herdr-app check "$MOD"
-herdr-app status        # errors should be empty
+herdr-app status        # errors 应为空
 ```
 
-3. Dock it in a personal layout:
+3. 挂载到右侧栏：
 
 ```sh
 herdr-app do layout.clone --name main --as swarm-dock
 ```
 
-Edit `~/.config/herdr-app/layouts/swarm-dock.json`:
+编辑 `~/.config/herdr-app/layouts/swarm-dock.json`：
 
-- In `panel`, remove `"hidden": true` and set `"size": { "px": 480 }`.
-- In `panel-body`'s `children`, append `{ "id": "swarm-board", "type": "block", "content": { "mod": "swarm-board" } }` and set `"active": "swarm-board"`.
+- 在 `panel` 节点中移除 `"hidden": true`，将 `"size"` 设为 `{ "px": 480 }`。
+- 在 `panel-body` 的 `children` 末尾追加 `{ "id": "swarm-board", "type": "block", "content": { "mod": "swarm-board" } }`，并将 `"active"` 设为 `"swarm-board"`。
 
-The change applies immediately. Switch back with `herdr-app do layout.switch --name main`. You can also open the panel beside the current pane with `herdr-app do pane.split '{"direction":"right","mod":"swarm-board"}'`, or in its own tab via `herdr-app do tab.new --mod swarm-board`.
+保存即生效。切回默认布局用 `herdr-app do layout.switch --name main`；也可在当前窗格右侧快速分屏打开：`herdr-app do pane.split '{"direction":"right","mod":"swarm-board"}'`，或用 `herdr-app do tab.new --mod swarm-board` 在独立 Tab 打开。
 
-### How tasks are counted
+### 任务进度计算规则
 
-A PM post that names a member counts as one task for that member. That member's next `[done]` post settles all of its earlier open tasks. The PM's closing `@all [done]` post settles everything still open (members often answer a small follow-up fix without `[done]`) and tells every member to stop without replying, so the board ends cleanly on it.
+PM 点名某位成员的贴文算该成员的一件任务；该成员后续带 `[done]` 的贴文会结算它此前所有未完成任务；PM 收工的 `@all [done]` 会结算所有剩余未完成任务（成员回答小修正常常不加 `[done]`），并通知全体成员直接停止、不再回复，让看板干净结束。
 
-The relationship graph uses a **left-trunk vertical tree** with rounded-rectangle member cards, animated breathing/ripple connection ports, and a dedicated **right-hand arc lane** for comet-trail peer message animations, alongside timeline replay, mentions counts, overview, board, and members views.
+关系图采用**左干右枝圆角长方形树形图**：左侧主干展示 PM 与成员的层级关系与任务进度，连接点支持呼吸与收发波纹动画，右侧预留独立弧线通道展示成员间消息的彗星飞行动画；同时提供时间轴回放、点名统计、总览、看板和成员视图。
 
-## Files
+## 项目文件
 
-| Path | Contents |
+| 路径 | 内容 |
 |---|---|
-| `swarm/swarm` | Board and member CLI |
-| `swarm/RULES.md` | Collaboration and protocol rules |
-| `swarm/MODELS.md` | Verified CLI/model guide for the PM |
-| `swarm/roles/` | Core and optional role instructions |
-| `swarm/herdr-mod/swarm-board/` | Herdr board panel mod |
-| `EXAMPLE.md` | Framework-neutral task brief example |
+| `swarm/swarm` | 看板和成员 CLI 管理脚本 |
+| `swarm/RULES.md` | 协作约定与 `[done]`/`[blocked]` 协议 |
+| `swarm/MODELS.md` | 已核对的模型清单与 PM 分工建议 |
+| `swarm/roles/` | 全栈开发角色说明 |
+| `swarm/herdr-mod/swarm-board/` | Herdr 看板面板 Mod |
+| `docs/` | 新版看板面板截图 |
+| `EXAMPLE.md` | 与技术栈无关的任务简报示例 |
 
-## License
+## 授权
 
 [MIT](LICENSE)
