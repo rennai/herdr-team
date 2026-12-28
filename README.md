@@ -135,7 +135,14 @@ herdr-app do layout.clone --name main --as swarm-dock
 - 在 `panel` 节点中移除 `"hidden": true`，将 `"size"` 设为 `{ "px": 480 }`。
 - 在 `panel-body` 的 `children` 末尾追加 `{ "id": "swarm-board", "type": "block", "content": { "mod": "swarm-board" } }`，并将 `"active"` 设为 `"swarm-board"`。
 
-保存即生效。切回默认布局用 `herdr-app do layout.switch --name main`；也可在当前窗格右侧快速分屏打开：`herdr-app do pane.split '{"direction":"right","mod":"swarm-board"}'`，或用 `herdr-app do tab.new --mod swarm-board` 在独立 Tab 打开。
+保存后若右侧栏仍未出现（文件改了但界面不变），多半是**运行时节点状态覆盖**：Herdr 会把面板的隐藏/宽度记录在 `~/.config/herdr-app/layouts/.state/<布局名>.json` 的 `nodes` 里，且优先于布局文件（点过右上角 Files/Changes 折叠按钮就会留下 `"hidden": true`）。用命令清掉覆盖即可：
+
+```sh
+herdr-app do layout.show --id panel
+herdr-app do layout.resize --id panel --px 480
+```
+
+切回默认布局用 `herdr-app do layout.switch --name main`；也可在当前窗格右侧快速分屏打开：`herdr-app do pane.split '{"direction":"right","mod":"swarm-board"}'`，或用 `herdr-app do tab.new --mod swarm-board` 在独立 Tab 打开。
 
 ### 任务进度计算规则
 
