@@ -25,7 +25,7 @@ const ROLE = {
   architect: "架构师",
 };
 const ROLE_ORDER = ["senior", "engineer", "designer", "visual", "reviewer", "qa", "architect"];
-const STATE = { working: "工作中", blocked: "等你处理", done: "完成", idle: "待命", killed: "离开", gone: "不在", live: "在线" };
+const STATE = { working: "工作中", blocked: "待审批", done: "完成", idle: "待命", killed: "已退出", gone: "已离线", live: "在线" };
 
 const GREEN = "#5E8F3F", GREEN_FILL = "#EEF4E7", GREEN_DARK_FILL = "#18281D";
 const BLUE = "#3D7BD9";
@@ -592,7 +592,7 @@ export default class SwarmBoard extends View {
               .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child("PM"))
               .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(ROLE.pm))
               .child(div().px(6).py(1).rounded(6).bg(badgeBg).text_size(10.5).font_semibold().text_color(badgeColor)
-                .child(closed ? `收工 ${settled}/${total}` : total ? `${settled}/${total}` : "在线")))
+                .child(closed ? `已完成 ${settled}/${total}` : total ? `${settled}/${total}` : "在线")))
             .child(div().truncate().text_size(11).text_color(t.dim)
               .child(cap.model ?? VENDOR_NAME[cap.agent] ?? cap.agent ?? "协调中"))),
       ),
@@ -899,7 +899,7 @@ export default class SwarmBoard extends View {
         t,
       ));
     } else {
-      cards.push(this.ghostCard("nd-wait-lead", layout.root, "等 PM 开工", dark, t));
+      cards.push(this.ghostCard("nd-wait-lead", layout.root, "等待 PM 启动", dark, t));
     }
 
     for (const n of names) {
@@ -984,7 +984,7 @@ export default class SwarmBoard extends View {
     const legend = h_flex().gap(16).items_center().px(18).pt(10).pb(16)
       .child(h_flex().gap(6).items_center().child(swatch(GREEN)).child(div().text_size(12).text_color(t.muted).child("任务进度")))
       .child(h_flex().gap(6).items_center().child(swatch(BLUE)).child(div().text_size(12).text_color(t.muted).child("刚发出的消息")))
-      .child(h_flex().gap(6).items_center().child(swatch(AMBER, [5, 4])).child(div().text_size(12).text_color(t.muted).child("等你处理")));
+      .child(h_flex().gap(6).items_center().child(swatch(AMBER, [5, 4])).child(div().text_size(12).text_color(t.muted).child("待审批")));
 
     return v_flex().id("graph").flex_1().min_h(0).overflow_y_scrollbar()
       .child(this.replayBar(t, b, members))
@@ -996,7 +996,7 @@ export default class SwarmBoard extends View {
   // The last few posts, newest first, with a bar in the sender's colour. Click one to replay its flight animation.
   feed(t, members, posts, rows = 3, dark = false) {
     const recent = posts.slice(-rows).reverse();
-    if (!recent.length) return div().px(18).pt(10).text_size(12.5).text_color(t.dim).child("PM 开工后，对话会出现在这里。");
+    if (!recent.length) return div().px(18).pt(10).text_size(12.5).text_color(t.dim).child("PM 启动后，对话会出现在这里。");
     const doneBg = dark ? GREEN_DARK_FILL : GREEN_FILL;
     return v_flex().px(16).pt(8).gap(6)
       .child(div().px(2).text_size(12).text_color(t.muted).child("最新对话"))
@@ -1059,9 +1059,9 @@ export default class SwarmBoard extends View {
         }, true))
         .child(btn("next", "▶", (_, cx) => this.seek(at + 1, cx, true)))
         .child(div().w(8))
-        .child(div().text_size(13).font_semibold().text_color(t.foreground).child(this.cursor == null ? `${n} 则贴文` : `第 ${at} / ${n} 则`))
+        .child(div().text_size(13).font_semibold().text_color(t.foreground).child(this.cursor == null ? `${n} 条消息` : `第 ${at} / ${n} 条`))
         .child(div().flex_1())
-        .child(div().text_size(12.5).text_color(t.muted).child(first ? `历时 ${span(ms(first.at), end)}` : "")))
+        .child(div().text_size(12.5).text_color(t.muted).child(first ? `耗时 ${span(ms(first.at), end)}` : "")))
       .child(ticks)
       .child(slider)
       .child(h_flex().gap(6).items_center()
@@ -1069,7 +1069,7 @@ export default class SwarmBoard extends View {
           .child(chip("m-graph", "关系图", this.mode === "graph", (_, cx) => { this.mode = "graph"; cx.notify(); }))
           .child(chip("m-mentions", "点名", this.mode === "mentions", (_, cx) => { this.mode = "mentions"; cx.notify(); })))
         .child(div().flex_1())
-        .child(chip("pacing", this.pacing === "even" ? "平均间隔" : "照实际时间", false, (_, cx) => { this.pacing = this.pacing === "even" ? "real" : "even"; cx.notify(); }))
+        .child(chip("pacing", this.pacing === "even" ? "平均间隔" : "按实际时间", false, (_, cx) => { this.pacing = this.pacing === "even" ? "real" : "even"; cx.notify(); }))
         .child(chip("speed", `${this.speed}×`, false, (_, cx) => { this.speed = this.speed >= 4 ? 1 : this.speed * 2; cx.notify(); })));
   }
 
@@ -1094,7 +1094,7 @@ export default class SwarmBoard extends View {
 
   boardTab(t, b, posts, dark) {
     const members = b?.members ?? {};
-    if (!posts.length) return div().p(20).text_size(13).text_color(t.dim).child("PM 开工后，贴文会出现在这里。");
+    if (!posts.length) return div().p(20).text_size(13).text_color(t.dim).child("PM 启动后，消息会出现在这里。");
     return v_flex().id("posts").flex_1().min_h(0).p(16).gap(10).overflow_y_scrollbar()
       .children([...posts].reverse().map((p) => this.postCard(t, p, members, dark)));
   }
@@ -1127,7 +1127,7 @@ export default class SwarmBoard extends View {
         .when(n !== LEAD, (el) => el
           .child(h_flex().w_full().h(4).rounded(2).bg(t.border)
             .child(div().h_full().rounded(2).bg(GREEN).flex_grow(pct)).child(div().h_full().flex_grow(1 - pct)))
-          .child(div().text_size(12).text_color(t.dim).child(`任务 ${pg?.settled ?? 0}/${pg?.given ?? 0} 完成 · 贴文 ${pg?.posts ?? 0} 则`)));
+          .child(div().text_size(12).text_color(t.dim).child(`任务 ${pg?.settled ?? 0}/${pg?.given ?? 0} 完成 · 消息 ${pg?.posts ?? 0} 条`)));
     };
     const order = [...(members[LEAD] ? [LEAD] : []), ...ordered(members)];
     return v_flex().id("members").flex_1().min_h(0).p(16).gap(10).overflow_y_scrollbar().children(order.map(card));
@@ -1145,9 +1145,9 @@ export default class SwarmBoard extends View {
       .child(div().text_size(18).font_semibold().text_color(t.foreground).child(value));
     return v_flex().id("overview").flex_1().min_h(0).p(16).gap(12).overflow_y_scrollbar()
       .child(h_flex().gap(8)
-        .child(stat("贴文", String(posts.length)))
+        .child(stat("消息", String(posts.length)))
         .child(stat("任务", `${settled}/${total}`))
-        .child(stat("历时", first ? span(ms(first.at), this.cursor == null && !closedRun(posts) ? Date.now() : ms(last.at)) : "—")))
+        .child(stat("耗时", first ? span(ms(first.at), this.cursor == null && !closedRun(posts) ? Date.now() : ms(last.at)) : "—")))
       .child(v_flex().p(14).gap(10).rounded(10).bg(t.background).border_1().border_color(t.border).children(names.map((n) => {
         const pg = prog[n], pct = pg.given ? pg.settled / pg.given : 0;
         return h_flex().gap(10).items_center()
@@ -1172,7 +1172,7 @@ export default class SwarmBoard extends View {
     const banner = this.waiting(t, members, live, dark);
     this.banner = !!banner;
     let body;
-    if (this.error) body = div().p(20).text_size(13).text_color(AMBER).child(`读不到看板：${this.error}`);
+    if (this.error) body = div().p(20).text_size(13).text_color(AMBER).child(`读取看板失败：${this.error}`);
     else if (this.tab === "board") body = this.boardTab(t, b, posts, dark);
     else if (this.tab === "members") body = this.membersTab(t, b, posts, live, dark);
     else if (this.tab === "overview") body = this.overviewTab(t, b, posts, dark);

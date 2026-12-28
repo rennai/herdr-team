@@ -12,7 +12,7 @@
 
 ## 看板汇报
 
-- 开工先执行 `swarm read` 了解背景与接口约定。
+- 启动后先执行 `swarm read` 了解背景与接口约定。
 - 完成后发：`swarm post "@pm [done] <交付摘要、产出路径与检查结果>"`（需要下游衔接时同时 `@senior` 或 `@engineer`）。
-- 返工时引用原贴文编号（如 `#12`）；遇阻塞发 `swarm post "@pm [blocked] <原因与所需决定>"`。
-- 发完即停，禁止 `sleep`、轮询或自行 `swarm wait`；收到 PM 收工 `[done]` 后不再回复。
+- 返工时引用原消息编号（如 `#12`）；遇阻塞发 `swarm post "@pm [blocked] <原因与所需决定>"`。
+- 发完即停，禁止 `sleep`、轮询或自行 `swarm wait`；收到 PM 结束 `[done]` 后不再回复。

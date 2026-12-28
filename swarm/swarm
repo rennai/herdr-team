@@ -10,6 +10,7 @@ The lead is the PM (`pm`): it plans, hands out work and signs it off.
   swarm start --title "..." [--agent A] [--model M] [--thinking L] [--cwd DIR] [--force] "brief"
   swarm init --title "..." [--agent A] [--model M]               the PM registers itself on the board
   swarm add NAME --agent codex|agy|pi --role ROLE [--model M] [--thinking L] "brief"
+  swarm models [--agent pi|agy|codex] [--json]                     list models on this machine
   swarm post "@engineer the profile edit API and page are yours"
   swarm read [--since N] [--json]
   swarm wait [--since N] [--for NAME] [--timeout S]   (--version V: until the board changes at all)
@@ -157,7 +158,7 @@ def deliver(board, post):
             results[name] = "no-terminal"  # e.g. a PM started from a plain shell: it reads the board
             return
         closing = post["done"] and post["from"] == LEAD  # the PM's [done] closes the run
-        hint = "项目收工了：不用回复，停下来就好" if closing else f"回复用 {cmd} post \"@{post['from']} …\"，看全部用 {cmd} read"
+        hint = "项目已结束：不用回复，停下来就好" if closing else f"回复用 {cmd} post \"@{post['from']} …\"，看全部用 {cmd} read"
         note = f"[看板 #{post['seq']}] {post['from']} → @{name}：{post['text']}\n（{hint}）"
         code, out = hc("send", m["terminal"], note)
         if code == 0:
@@ -207,6 +208,166 @@ def fmt(p):
 
 DEFAULT_PM_AGENT = "agy"
 DEFAULT_PM_MODEL = {"agy": "gemini-4-neon-high"}
+PI_CORE_ALIASES = ("glm-5.4", "kimi-k3.1-pro", "qwen4-max", "deepseek-v4.1-flash")
+LOCAL_MODELS_FILE = Path.home() / ".config" / "herdr-swarm-kit" / "models.json"
+
+
+def load_local_model_map():
+    """Optional machine-local override map (~/.config/herdr-swarm-kit/models.json)."""
+    if not LOCAL_MODELS_FILE.exists():
+        return {}
+    try:
+        data = json.loads(LOCAL_MODELS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    pi_map = data.get("pi") if isinstance(data.get("pi"), dict) else data
+    return {str(k).lower(): str(v) for k, v in pi_map.items() if isinstance(v, str) and v.strip()}
+
+
+def list_pi_models():
+    """Return [(provider, model, full_id), ...] from `pi --list-models`."""
+    try:
+        r = subprocess.run(["pi", "--list-models"], capture_output=True, text=True, timeout=15)
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    rows = []
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[0].lower() == "provider":
+            continue
+        provider, model = parts[0], parts[1]
+        rows.append((provider, model, f"{provider}/{model}"))
+    return rows
+
+
+def _is_auto_route(provider, model, full_id):
+    return model.lower().startswith("auto/") or "/auto/" in full_id.lower() or provider.lower() == "auto"
+
+
+def resolve_pi_model(spec, available=None, local_map=None, prefix=None):
+    """Resolve a logical Pi model name (e.g. 'glm-5.4') to this machine's provider/model ID.
+
+    Priority:
+    1) ~/.config/herdr-swarm-kit/models.json override
+    2) SWARM_PI_PREFIX env var (when spec has no '/')
+    3) Local `pi --list-models`: exact match -> suffix match (auto/ preferred) -> substring match (auto/ preferred)
+    """
+    if not spec:
+        return spec
+    if local_map is None:
+        local_map = load_local_model_map()
+    if spec.lower() in local_map:
+        return local_map[spec.lower()]
+    if prefix is None:
+        prefix = os.environ.get("SWARM_PI_PREFIX", "").strip()
+    if prefix and "/" not in spec:
+        return f"{prefix.rstrip('/')}/{spec}"
+
+    rows = list_pi_models() if available is None else available
+    if not rows:
+        return spec
+
+    want = spec.lower()
+    for _, model, full_id in rows:
+        if full_id.lower() == want or model.lower() == want:
+            return full_id
+
+    suffix_hits = [
+        row for row in rows
+        if row[1].lower().endswith("/" + want) or row[2].lower().endswith("/" + want)
+    ]
+    if suffix_hits:
+        suffix_hits.sort(key=lambda r: (not _is_auto_route(*r), r[2] != spec, r[2].lower()))
+        return suffix_hits[0][2]
+
+    sub_hits = [row for row in rows if want in row[2].lower()]
+    if sub_hits:
+        sub_hits.sort(key=lambda r: (not _is_auto_route(*r), len(r[2]), r[2].lower()))
+        return sub_hits[0][2]
+
+    sample = ", ".join(r[2] for r in rows[:10])
+    sys.exit(f"swarm: Pi model {spec!r} not found on this machine (sample: {sample}; run `swarm models` to inspect)")
+
+
+def list_agy_gemini_models():
+    try:
+        r = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=20)
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return []
+    if r.returncode != 0:
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if not line or line.lower().startswith("fetching"):
+            continue
+        slug = line.split()[0]
+        if slug.lower().startswith("gemini"):
+            out.append(line)
+    return out
+
+
+def read_codex_defaults():
+    cfg = Path.home() / ".codex" / "config.toml"
+    info = {}
+    if not cfg.exists():
+        return info
+    try:
+        for line in cfg.read_text(encoding="utf-8").splitlines():
+            m = re.match(r'^\s*(model|model_reasoning_effort)\s*=\s*"([^"]+)"', line)
+            if m:
+                info[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return info
+
+
+def cmd_models(a):
+    agents = [a.agent] if a.agent else ["agy", "pi", "codex"]
+    result = {}
+    if "agy" in agents:
+        result["agy"] = list_agy_gemini_models()
+    if "pi" in agents:
+        rows = list_pi_models()
+        local_map = load_local_model_map()
+        aliases = {}
+        for name in PI_CORE_ALIASES:
+            if name in local_map:
+                aliases[name] = local_map[name]
+            else:
+                want = name.lower()
+                hits = [r for r in rows if r[1].lower() == want or r[1].lower().endswith("/" + want) or r[2].lower().endswith("/" + want)]
+                if hits:
+                    hits.sort(key=lambda r: (not _is_auto_route(*r), r[2].lower()))
+                    aliases[name] = hits[0][2]
+        result["pi"] = {"aliases": aliases, "models": [r[2] for r in rows]}
+    if "codex" in agents:
+        result["codex"] = read_codex_defaults()
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if "agy" in result:
+        print("== agy (Gemini) ==")
+        for line in result["agy"] or ["(not found or not signed in)"]:
+            print(f"  {line}")
+    if "pi" in result:
+        print("== pi (resolved aliases) ==")
+        for k, v in result["pi"]["aliases"].items():
+            print(f"  {k:<22} -> {v}")
+        if not result["pi"]["aliases"]:
+            print("  (no core aliases matched)")
+        print(f"== pi (all: {len(result['pi']['models'])}) ==")
+        for mid in result["pi"]["models"]:
+            print(f"  {mid}")
+    if "codex" in result:
+        print("== codex (config.toml defaults) ==")
+        c = result["codex"]
+        print(f"  model: {c.get('model', '(unset)')}")
+        print(f"  model_reasoning_effort: {c.get('model_reasoning_effort', '(unset)')}")
 
 AGENTS = {
     # Each supported CLI is started interactively through hc so `hc send` can wake it for follow-ups.
@@ -239,6 +400,8 @@ def cmd_start(a):
     if board["members"].get(LEAD) and not a.force:
         sys.exit("swarm: this board already has a PM (use --force to start over)")
     model = a.model or DEFAULT_PM_MODEL.get(a.agent)
+    if a.agent == "pi" and model:
+        model = resolve_pi_model(model)
     cwd = str(Path(a.cwd or os.getcwd()).resolve())
     role_file = HERE / "roles" / f"{LEAD}.md"
     rules = HERE / "RULES.md"
@@ -250,7 +413,7 @@ def cmd_start(a):
         f"看板 {BOARD} 已由 {cmd} start 初始化完成（标题：{a.title}），你已登记为 {LEAD}，**不要再运行 {cmd} init**。"
         f"严守 PM 纪律：你不写业务代码、不画图、不替成员跑测试；先侦察当前项目结构、技术栈与测试命令，"
         f"划清文件边界与接口契约后，自主用 {cmd} add 派工（仅使用 {models} 所列模型）。"
-        f"全部验收通过后，发 {cmd} post \"@all [done] <总结、验证命令与结果、未完成项>\" 收工。"
+        f"全部验收通过后，发 {cmd} post \"@all [done] <总结、验证命令与结果、未完成项>\" 结束任务。"
         f"用户任务需求：{a.brief}"
     )
     argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking)
@@ -312,13 +475,14 @@ def cmd_add(a):
     if a.name in board["members"] and board["members"][a.name].get("state") != "killed":
         sys.exit(f"swarm: {a.name} is already on the board")
     cwd = str(Path(a.cwd or os.getcwd()).resolve())
+    model = resolve_pi_model(a.model) if a.agent == "pi" and a.model else a.model
     role_file = HERE / "roles" / f"{a.role}.md"
     rules = HERE / "RULES.md"
     cmd = swarm_cmd()
     prompt = (f"你是这个项目团队的 {a.name}（{a.role}）。先读 {rules} 和 {role_file}，照着做。"
               f"看板命令用 {cmd}（完成用 @pm [done]，卡住用 @pm [blocked]）。"
               f"你的任务：{a.brief}")
-    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, a.model, a.thinking)
+    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking)
     labels = ["--label", f"swarm={BOARD}", "--label", f"swarm.role={a.role}", "--label", f"swarm.agent={a.agent}"]
     mine = os.environ.get("HC_TERMINAL_ID")
     if mine:  # show the member beside the PM in the Herdr window
@@ -332,7 +496,7 @@ def cmd_add(a):
         sys.exit(f"swarm: hc run failed: {out}")
 
     def change(b):
-        entry = {"agent": a.agent, "role": a.role, "model": a.model, "terminal": out["address"],
+        entry = {"agent": a.agent, "role": a.role, "model": model, "terminal": out["address"],
                  "cwd": cwd, "state": "live", "since": now()}
         if a.thinking:
             entry["thinking"] = a.thinking
@@ -345,7 +509,7 @@ def cmd_add(a):
             if p["seq"] == post["seq"]:
                 p["delivery"] = {a.name: "argv"}
     update(core, mark)
-    meta = " ".join(x for x in (a.agent, a.model, f"thinking={a.thinking}" if a.thinking else None) if x)
+    meta = " ".join(x for x in (a.agent, model, f"thinking={a.thinking}" if a.thinking else None) if x)
     print(f"{a.name} = {out['address']} ({meta}, {a.role}); brief is #{post['seq']}")
 
 
@@ -435,8 +599,8 @@ def cmd_reset(a):
 ESC = "\x1b["
 RGB = {"codex": (16, 163, 127), "agy": (66, 133, 244), "pi": (168, 85, 247)}
 MARK = {"codex": "🌿", "agy": "💧", "pi": "π"}
-STATE_ZH = {"working": "工作中", "blocked": "等你处理", "done": "完成", "idle": "待命", "killed": "离开",
-            "gone": "不在", "live": "在线"}
+STATE_ZH = {"working": "工作中", "blocked": "待审批", "done": "完成", "idle": "待命", "killed": "已退出",
+            "gone": "已离线", "live": "在线"}
 STATE_RGB = {"working": (230, 170, 40), "blocked": (225, 70, 70), "done": (70, 180, 90), "idle": (140, 140, 140)}
 
 
@@ -470,7 +634,7 @@ def cmd_watch(a):
         code, ls = hc("ls", "--json")
         live = {t["address"]: t for t in (ls.get("terminals") or [])} if isinstance(ls, dict) else {}
         cols, rows = os.get_terminal_size()
-        out = [color((150, 150, 150), "SWARM 看板  ", True) + color((235, 235, 235), board.get("title") or "（还没开团）", True), ""]
+        out = [color((150, 150, 150), "SWARM 看板  ", True) + color((235, 235, 235), board.get("title") or "（尚未启动）", True), ""]
         chips = []
         for name, m in board["members"].items():
             t = live.get(m.get("terminal")) if m.get("terminal") else None
@@ -602,6 +766,10 @@ def main():
     s.add_argument("--cwd")
     s.add_argument("--cmd", help=argparse.SUPPRESS)  # tests: a stand-in program
     s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("models")
+    s.add_argument("--agent", choices=sorted(AGENTS))
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_models)
     s = sub.add_parser("post")
     s.add_argument("text")
     s.add_argument("--as", dest="as_")
