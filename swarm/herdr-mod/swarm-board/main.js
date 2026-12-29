@@ -515,7 +515,9 @@ export default class SwarmBoard extends View {
 
   liveBadge(t, id) {
     const live = this.cursor == null;
+    const tip = live ? "当前为实时状态" : "回到最新实时状态";
     return h_flex().id(id).gap(6).items_center().cursor_pointer()
+      .tooltip(tip).accessibility_label(tip)
       .on_click((_, cx) => this.seek(Infinity, cx))
       .child(div().w(7).h(7).rounded(4).bg(live ? LIVE : t.dim))
       .child(div().text_size(12.5).text_color(live ? t.foreground : t.muted).child(live ? "Live" : "回到 Live"));
@@ -1053,15 +1055,23 @@ export default class SwarmBoard extends View {
     const at = this.cursor ?? n;
     const first = all[0], upto = all[Math.max(0, at - 1)];
     const end = this.cursor == null && !closedRun(all) ? Date.now() : ms(upto?.at);
-    const btn = (id, glyph, onClick, on) => div().id(id).w(30).h(30).rounded(8).flex().items_center().justify_center()
-      .cursor_pointer().bg(on ? t.hover : t.surface ?? t.background).hover((s) => s.bg(t.hover))
-      .text_size(12.5).text_color(t.foreground).on_click(onClick).child(glyph);
+    const canPrev = n > 0 && at > 0;
+    const canPlay = n > 0;
+    const canNext = n > 0 && at < n;
+    const btn = (id, iconName, tip, onClick, { on = false, enabled = true } = {}) => div().id(id).w(30).h(30).rounded(8)
+      .flex().items_center().justify_center()
+      .bg(on ? t.hover : t.surface ?? t.background)
+      .text_color(t.foreground)
+      .tooltip(tip).accessibility_label(tip)
+      .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick))
+      .when(!enabled, (el) => el.opacity(0.35))
+      .child(svg(`mods/swarm-board/${iconName}.svg`).size(15).flex_none());
     const s = this.slider;
     const slider = s ? Slider.new(s).w_full().child(
-      SliderTrack.new(s).flex().items_center().h(20).w_full().child(
-        SliderIndicator.new(s).relative().w_full().h(3).rounded(2).bg(t.border)
+      SliderTrack.new(s).flex().items_center().h(20).w_full().px(6).cursor_pointer().child(
+        SliderIndicator.new(s).relative().w_full().h(4).rounded(2).bg(t.border)
           .range_style((fill) => fill.rounded(2).bg(t.foreground))
-          .child(SliderThumb.new(s).size(13).rounded(7).bg(t.foreground).ml(-6)))) : div().h(20);
+          .child(SliderThumb.new(s).size(12).rounded(6).bg(t.foreground).ml(-6).mt(-4)))) : div().h(20);
     // The whole run as one strip: a tick per post in the sender's colour (taller for the
     // PM, green and tallest for [done]); click one to jump there.
     const ticks = n ? h_flex().h(18).w_full().items_end().gap(n > 120 ? 0 : 1).children(all.map((p, i) => {
@@ -1071,20 +1081,21 @@ export default class SwarmBoard extends View {
         .cursor_pointer().on_click((_, cx) => this.seek(i + 1, cx, true))
         .child(div().w_full().max_w(12).h(p.done ? 18 : p.from === LEAD ? 12 : 8).rounded(1).bg(color).opacity(i < at ? 1 : 0.25));
     })) : div().h(18);
-    const chip = (id, label, on, onClick) => div().id(id).px(9).h(26).rounded(7).flex().items_center().cursor_pointer()
+    const chip = (id, label, on, onClick, tip) => div().id(id).px(9).h(26).rounded(7).flex().items_center().cursor_pointer()
       .bg(on ? t.background : t.hover).when(on, (el) => el.border_1().border_color(t.border))
+      .when(!!tip, (el) => el.tooltip(tip).accessibility_label(tip))
       .text_size(12.5).text_color(on ? t.foreground : t.muted).on_click(onClick).child(label);
     return v_flex().px(18).pt(12).gap(6)
       .child(h_flex().gap(3).items_center()
-        .child(btn("first", "⏮", (_, cx) => this.seek(0, cx)))
-        .child(btn("prev", "◀", (_, cx) => this.seek(at - 1, cx, true)))
-        .child(btn("play", this.playing ? "⏸" : "▶", (_, cx) => {
+        .child(btn("first", "replay-first", "回到开头", (_, cx) => this.seek(0, cx), { enabled: canPrev }))
+        .child(btn("prev", "replay-prev", "上一条", (_, cx) => this.seek(at - 1, cx, true), { enabled: canPrev }))
+        .child(btn("play", this.playing ? "replay-pause" : "replay-play", this.playing ? "暂停回放" : "自动回放", (_, cx) => {
           if (this.playing) this.playing = false;
           else { if (this.cursor == null) this.cursor = 0; this.playing = true; }
           this.slider?.set_value(this.cursor ?? n);
           cx.notify();
-        }, true))
-        .child(btn("next", "▶", (_, cx) => this.seek(at + 1, cx, true)))
+        }, { on: true, enabled: canPlay }))
+        .child(btn("next", "replay-next", "下一条", (_, cx) => this.seek(at + 1, cx, true), { enabled: canNext }))
         .child(div().w(8))
         .child(div().text_size(13).font_semibold().text_color(t.foreground).child(this.cursor == null ? `${n} 条消息` : `第 ${at} / ${n} 条`))
         .child(div().flex_1())
@@ -1093,11 +1104,11 @@ export default class SwarmBoard extends View {
       .child(slider)
       .child(h_flex().gap(6).items_center()
         .child(h_flex().p(3).gap(2).rounded(9).bg(t.hover)
-          .child(chip("m-graph", "关系图", this.mode === "graph", (_, cx) => { this.mode = "graph"; cx.notify(); }))
-          .child(chip("m-mentions", "点名", this.mode === "mentions", (_, cx) => { this.mode = "mentions"; cx.notify(); })))
+          .child(chip("m-graph", "关系图", this.mode === "graph", (_, cx) => { this.mode = "graph"; cx.notify(); }, "显示成员协作树与消息动画"))
+          .child(chip("m-mentions", "点名", this.mode === "mentions", (_, cx) => { this.mode = "mentions"; cx.notify(); }, "按 @点名 关系高亮连线")))
         .child(div().flex_1())
-        .child(chip("pacing", this.pacing === "even" ? "平均间隔" : "按实际时间", false, (_, cx) => { this.pacing = this.pacing === "even" ? "real" : "even"; cx.notify(); }))
-        .child(chip("speed", `${this.speed}×`, false, (_, cx) => { this.speed = this.speed >= 4 ? 1 : this.speed * 2; cx.notify(); })));
+        .child(chip("pacing", this.pacing === "even" ? "平均间隔" : "按实际时间", false, (_, cx) => { this.pacing = this.pacing === "even" ? "real" : "even"; cx.notify(); }, "切换回放节奏（平均间隔 / 按实际时间）"))
+        .child(chip("speed", `${this.speed}×`, false, (_, cx) => { this.speed = this.speed >= 4 ? 1 : this.speed * 2; cx.notify(); }, "切换回放倍速（1× / 2× / 4×）")));
   }
 
   // ---- other tabs ----
