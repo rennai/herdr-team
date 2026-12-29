@@ -598,6 +598,9 @@ def cmd_add(a):
     if a.agent == "agy" and model and a.thinking:
         model, _ = resolve_agy_model_and_effort(model, a.thinking)
     role_file = HERE / "roles" / f"{a.role}.md"
+    if not role_file.is_file():
+        known = ", ".join(sorted(p.stem for p in (HERE / "roles").glob("*.md")))
+        sys.exit(f"swarm: unknown role {a.role!r}; available: {known}")
     rules = HERE / "RULES.md"
     cmd = swarm_cmd()
     prompt = (f"你是这个项目团队的 {a.name}（{a.role}）。先读 {rules} 和 {role_file}，照着做。"
