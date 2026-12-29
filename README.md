@@ -102,33 +102,59 @@ swarm reset        # 清空看板（不动终端）
 - **Pi**：以交互式常驻会话启动（`pi --no-session`，**不使用 `--print`**），确保后续 `@名字` 唤醒可以持续多轮协作。支持 `--model` 与 `--thinking`。
 - **重新拉起已退出的成员**：已退出的成员仍保留在看板名单里，先 `swarm kill <名字>`，再重新 `swarm add`。
 
-## 安装看板面板（含右上角 Swarm 开关按钮）
+## 安装看板面板（含右上角 Swarm 开关与窗格头终端编号）
 
-仓库已包含 `swarm-board`（右侧看板面板）、`swarm-tabs`（克隆自 Herdr `sheet-tabs`，在右上角 `Files` / `Changes` 旁新增一键展开/收起侧栏的 **`Swarm`** 按钮）以及配套布局 `swarm-board.json`，换机器直接拷贝即可生效：
+仓库已包含完整可移植的 Herdr Mod 套件：`swarm-board`（右侧看板面板，自动回退 `PATH` 上的 `swarm`）、`swarm-tabs`（克隆自 `sheet-tabs`，右上角新增一键展开/收起侧栏的 **`Swarm`** 按钮）、`swarm-pane`（克隆自 `sheet-pane`，在窗格标题栏显示 `hc` 终端编号，远端机器自动带 `<machine>/` 前缀并支持点击复制）以及配套布局 `swarm-board.json`。
 
-1. 拷贝两个 Mod 与布局文件（推荐将 `swarm/` 目录软链防漂移）：
+### 一键安装（推荐）
+
+```sh
+# 自包含拷贝模式（默认，不留软链；移动或删除仓库也不影响 Herdr）并自动 check + 切换布局
+./swarm/swarm mod install --switch
+
+# 开发调试模式（软链到仓库文件，热重载且不污染仓库目录）
+./swarm/swarm mod install --link --switch
+
+# 仅校验已安装的 3 个 Mod
+./swarm/swarm mod check
+```
+
+### 导出便携包（跨机器迁移）
+
+```sh
+./swarm/swarm mod pack /tmp/herdr-swarm-bundle --check
+# 将导出目录合并拷贝到目标机器的 ~/.config/herdr-app/（或 $HERDR_APP_HOME）
+cp -R /tmp/herdr-swarm-bundle/. ~/.config/herdr-app/
+herdr-app do layout.switch --name swarm-board
+```
+
+导出目录采用 Herdr 原生结构（`layouts/swarm-board.json` + `mods/{swarm-board,swarm-tabs,swarm-pane}/`），零软链且已内置运行所需的 `swarm`、`RULES.md`、`MODELS.md` 与 `roles/`（不会递归拷贝 `herdr-mod/`）。
+
+- **窗格头终端编号（`swarm-pane`）**：位于窗格标题「名称」之后、「路径 · 分支」之前（本机如 `t111`，远端如 `homemac/t17`）。点击编号徽章即可复制完整地址；可在 **`Settings → Look → Terminal IDs`** 随时开关显示。
+- 切换后右上角会出现 **`Files  Changes  Swarm`** 三个按钮，点击 **`Swarm`** 即可随时打开/关闭右侧 Swarm 侧栏，并且切换 Space 时会记住各自选中的面板。
+
+<details>
+<summary>手动拷贝备选步骤</summary>
 
 ```sh
 HERDR="$HOME/.config/herdr-app"
-mkdir -p "$HERDR/mods/swarm-board" "$HERDR/mods/swarm-tabs" "$HERDR/layouts"
+mkdir -p "$HERDR/mods/swarm-board/swarm" "$HERDR/mods/swarm-tabs" "$HERDR/mods/swarm-pane" "$HERDR/layouts"
 
 cp swarm/herdr-mod/swarm-board/main.js swarm/herdr-mod/swarm-board/mod.json "$HERDR/mods/swarm-board/"
-ln -sfn "$(pwd)/swarm" "$HERDR/mods/swarm-board/swarm"   # 如需脱离仓库路径请改用 cp -R
-
-cp -R swarm/herdr-mod/swarm-tabs/. "$HERDR/mods/swarm-tabs/"
+cp swarm/swarm swarm/RULES.md swarm/MODELS.md "$HERDR/mods/swarm-board/swarm/"
+cp -R swarm/roles "$HERDR/mods/swarm-board/swarm/"
+cp swarm/herdr-mod/swarm-tabs/main.js swarm/herdr-mod/swarm-tabs/sidebar.js swarm/herdr-mod/swarm-tabs/mod.json swarm/herdr-mod/swarm-tabs/*.svg "$HERDR/mods/swarm-tabs/"
+cp swarm/herdr-mod/swarm-pane/main.js swarm/herdr-mod/swarm-pane/mod.json "$HERDR/mods/swarm-pane/"
 cp swarm/herdr-mod/layouts/swarm-board.json "$HERDR/layouts/swarm-board.json"
-```
 
-2. 校验加载并切换布局：
-
-```sh
 herdr-app check "$HERDR/mods/swarm-board"
 herdr-app check "$HERDR/mods/swarm-tabs"
+herdr-app check "$HERDR/mods/swarm-pane"
 herdr-app do layout.switch --name swarm-board
 herdr-app status        # errors 应为空
 ```
 
-切换后右上角会出现 **`Files  Changes  Swarm`** 三个按钮，点击 **`Swarm`** 即可随时打开/关闭右侧 Swarm 侧栏，并且切换 Space 时会记住各自选中的面板。
+</details>
 
 保存后若右侧栏仍未出现（文件改了但界面不变），多半是**运行时节点状态覆盖**：Herdr 会把面板的隐藏/宽度记录在 `~/.config/herdr-app/layouts/.state/<布局名>.json` 的 `nodes` 里，且优先于布局文件（点过右上角 Files/Changes 折叠按钮就会留下 `"hidden": true`）。用命令清掉覆盖即可：
 
@@ -157,7 +183,8 @@ PM 点名某位成员的消息算该成员的一件任务；该成员后续带 `
 | `swarm/roles/` | 全栈开发角色说明 |
 | `swarm/herdr-mod/swarm-board/` | Herdr 右侧看板面板 Mod |
 | `swarm/herdr-mod/swarm-tabs/` | 克隆顶栏 Mod（右上角新增 `Swarm` 开关按钮） |
-| `swarm/herdr-mod/layouts/swarm-board.json` | 配套个人布局文件 |
+| `swarm/herdr-mod/swarm-pane/` | 克隆窗格标题栏 Mod（显示 `hc` 终端编号、远端前缀与点击复制） |
+| `swarm/herdr-mod/layouts/swarm-board.json` | 配套个人布局文件（含 `Terminal IDs` 开关） |
 | `docs/` | 新版看板面板截图 |
 | `EXAMPLE.md` | 与技术栈无关的任务说明示例 |
 

@@ -1,5 +1,6 @@
 {
  "id": "root",
+ "title": "Swarm Board",
  "cloned_from": {
   "name": "main",
   "version": "0.1.21"
@@ -204,6 +205,12 @@
      "label": "Folded"
     }
    ]
+  },
+  "terminal_ids": {
+   "kind": "switch",
+   "label": "Terminal IDs",
+   "description": "Show hc terminal IDs (with machine prefix for remote spaces) in pane headers.",
+   "default": true
   }
  },
  "type": "row",
@@ -327,7 +334,7 @@
           "pane": {
            "header": {
             "content": {
-             "mod": "sheet-pane"
+             "mod": "swarm-pane"
             },
             "height": 32,
             "program_background": true
@@ -447,5 +454,5 @@
   12,
   16
  ],
- "preview": "mods/sheet-tabs/preview.svg"
+ "preview": "mods/swarm-tabs/preview.svg"
 }

@@ -8,7 +8,7 @@
 
 import { View, div, image, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, Slider, SliderTrack, SliderIndicator, SliderThumb, SliderState } from "gpui-base";
-import { exec, appHome, terminals, theme, run, props as hostProps } from "herdr";
+import { exec, appHome, terminals, theme, run, checking, window as hostWindow, props as hostProps } from "herdr";
 
 const VENDOR = { codex: "#10A37F", agy: "#4285F4", pi: "#A855F7" };
 const VENDOR_NAME = { codex: "Codex", agy: "Antigravity", pi: "Pi" };
@@ -287,7 +287,10 @@ function progress(members, posts) {
 export default class SwarmBoard extends View {
   init(given, cx) {
     const props = { ...(hostProps() ?? {}), ...(given ?? {}) };
-    this.swarm = props.swarm ?? `${appHome()}/mods/swarm-board/swarm/swarm`;
+    const bundled = `${appHome()}/mods/swarm-board/swarm/swarm`;
+    this.swarmCandidates = [...new Set([props.swarm, bundled, "swarm"].filter(Boolean))];
+    this.swarm = this.swarmCandidates[0];
+    this.swarmResolved = false;
     this.board = null;
     this.error = null;
     this.tab = props.tab ?? "graph";
@@ -303,12 +306,14 @@ export default class SwarmBoard extends View {
     this.flight = null;      // {seq, start}: the post whose message packet is in flight / arriving
     this.flying = false;
 
+    if (checking()) return;
+
     cx.spawn(async (cx) => {
       let first = true;
       for (;;) {
         let version = -1;
         try {
-          const r = await exec(this.swarm, ["read", "--json"], { timeout: 30000 });
+          const r = await this.readBoard();
           if (r.code === 0) {
             const before = this.board?.posts?.length ?? 0;
             this.board = JSON.parse(r.stdout);
@@ -322,7 +327,7 @@ export default class SwarmBoard extends View {
             this.error = (r.stderr || r.stdout).trim().slice(0, 300);
           }
         } catch (e) {
-          this.error = String(e).slice(0, 300);
+          this.error = String(e.message ?? e).slice(0, 300);
         }
         cx.notify();
         if (this.error) { await cx.sleep(5000); continue; }
@@ -340,6 +345,7 @@ export default class SwarmBoard extends View {
     let wait = 0;
     let tickCount = 0;
     cx.timer.every(60, (cx) => {
+      if (hostWindow()?.visible === false) return;
       tickCount++;
       let shouldNotify = false;
 
@@ -376,6 +382,27 @@ export default class SwarmBoard extends View {
 
       if (shouldNotify) cx.notify();
     });
+  }
+
+  async readBoard() {
+    if (this.swarmResolved) {
+      try {
+        return await exec(this.swarm, ["read", "--json"], { timeout: 30000 });
+      } catch {
+        this.swarmResolved = false;
+      }
+    }
+    for (const cmd of this.swarmCandidates) {
+      try {
+        const r = await exec(cmd, ["read", "--json"], { timeout: 30000 });
+        this.swarm = cmd;
+        this.swarmResolved = true;
+        return r;
+      } catch {
+        // Try next candidate when executable cannot be spawned.
+      }
+    }
+    throw new Error(`未找到 swarm 命令（已尝试 ${this.swarmCandidates.join("、")}）。请运行 swarm mod install 或将 swarm 加入 PATH。`);
   }
 
   syncSlider(n) {

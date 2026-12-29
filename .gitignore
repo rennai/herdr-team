@@ -5,3 +5,5 @@ swarm/herdr-mod/swarm-board/gpui-kit.d.ts
 swarm/herdr-mod/swarm-board/jsconfig.json
 swarm/herdr-mod/swarm-tabs/gpui-kit.d.ts
 swarm/herdr-mod/swarm-tabs/jsconfig.json
+swarm/herdr-mod/swarm-pane/gpui-kit.d.ts
+swarm/herdr-mod/swarm-pane/jsconfig.json

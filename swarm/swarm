@@ -16,6 +16,9 @@ The lead is the PM (`pm`): it plans, hands out work and signs it off.
   swarm wait [--since N] [--for NAME] [--timeout S]   (--version V: until the board changes at all)
   swarm status [--json]
   swarm kill NAME
+  swarm mod install [--link] [--herdr-home DIR] [--no-bundle-swarm] [--switch] [--no-check]
+  swarm mod pack OUT_DIR [--no-bundle-swarm] [--check]
+  swarm mod check [--herdr-home DIR]
 
 Python 3 standard library only. Needs `hc` on PATH and must run where hc
 reaches the core (inside a Herdr or hc terminal, or with HC_SESSION set).
@@ -34,6 +37,11 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+HERDR_MOD_SRC = HERE / "herdr-mod"
+HERDR_MOD_NAMES = ("swarm-board", "swarm-tabs", "swarm-pane")
+HERDR_LAYOUT_NAME = "swarm-board"
+SWARM_RUNTIME_ITEMS = ("swarm", "RULES.md", "MODELS.md", "roles")
+MOD_IGNORE_NAMES = {".DS_Store", "gpui-kit.d.ts", "jsconfig.json", "__pycache__"}
 BOARD = os.environ.get("SWARM_BOARD", "swarm-board")
 LEAD = "pm"  # the member who started the board: plans, hands out work, closes the run
 RESERVED = {"all", LEAD}
@@ -737,6 +745,163 @@ def cmd_kill(a):
     print(f"{a.name} killed")
 
 
+def _default_herdr_home():
+    env = os.environ.get("HERDR_APP_HOME", "").strip()
+    return Path(env).expanduser() if env else Path.home() / ".config" / "herdr-app"
+
+
+def _remove_path(p):
+    if p.is_symlink() or p.is_file():
+        p.unlink()
+    elif p.exists():
+        shutil.rmtree(p)
+
+
+def _ignore_mod_entries(_dir, names):
+    return [n for n in names if n in MOD_IGNORE_NAMES]
+
+
+def _copy_mod_dir(src, dst):
+    _remove_path(dst)
+    shutil.copytree(src, dst, ignore=_ignore_mod_entries)
+
+
+def _link_mod_dir(src, dst):
+    _remove_path(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(src.iterdir()):
+        if entry.name in MOD_IGNORE_NAMES:
+            continue
+        (dst / entry.name).symlink_to(entry)
+
+
+def _bundle_swarm_runtime(dst_swarm_dir, link=False):
+    _remove_path(dst_swarm_dir)
+    if link:
+        dst_swarm_dir.symlink_to(HERE)
+        return
+    dst_swarm_dir.mkdir(parents=True, exist_ok=True)
+    for item in SWARM_RUNTIME_ITEMS:
+        src = HERE / item
+        if not src.exists():
+            continue
+        dst = dst_swarm_dir / item
+        if src.is_dir():
+            shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".DS_Store", "__pycache__"))
+        else:
+            shutil.copy2(src, dst)
+            if item == "swarm":
+                mode = dst.stat().st_mode
+                dst.chmod(mode | 0o111)
+
+
+def _install_bundle(target, link=False, bundle_swarm=True):
+    src_layout = HERDR_MOD_SRC / "layouts" / f"{HERDR_LAYOUT_NAME}.json"
+    missing = [str(HERDR_MOD_SRC / n) for n in HERDR_MOD_NAMES if not (HERDR_MOD_SRC / n).is_dir()]
+    if not src_layout.is_file():
+        missing.append(str(src_layout))
+    if missing:
+        sys.exit("swarm: missing mod source(s): " + ", ".join(missing))
+
+    mods_dir = target / "mods"
+    layouts_dir = target / "layouts"
+    mods_dir.mkdir(parents=True, exist_ok=True)
+    layouts_dir.mkdir(parents=True, exist_ok=True)
+
+    for name in HERDR_MOD_NAMES:
+        src = HERDR_MOD_SRC / name
+        dst = mods_dir / name
+        if link:
+            _link_mod_dir(src, dst)
+        else:
+            _copy_mod_dir(src, dst)
+
+    if bundle_swarm:
+        _bundle_swarm_runtime(mods_dir / "swarm-board" / "swarm", link=link)
+
+    dst_layout = layouts_dir / f"{HERDR_LAYOUT_NAME}.json"
+    _remove_path(dst_layout)
+    if link:
+        dst_layout.symlink_to(src_layout)
+    else:
+        shutil.copy2(src_layout, dst_layout)
+
+
+def _herdr_env(target=None):
+    if target is None:
+        return None
+    env = dict(os.environ)
+    env["HERDR_APP_HOME"] = str(target)
+    return env
+
+
+def _check_mods(target):
+    app = shutil.which("herdr-app")
+    if not app:
+        print("swarm: warning: herdr-app not found on PATH, skipped mod check", file=sys.stderr)
+        return True
+    env = _herdr_env(target)
+    ok = True
+    for name in HERDR_MOD_NAMES:
+        mod_path = target / "mods" / name
+        r = subprocess.run([app, "check", str(mod_path)], capture_output=True, text=True, env=env)
+        if r.returncode == 0:
+            print(f"[ok] check {name}")
+        else:
+            ok = False
+            detail = (r.stderr or r.stdout).strip()
+            print(f"[fail] check {name}: {detail}", file=sys.stderr)
+    return ok
+
+
+def cmd_mod_install(a):
+    target = Path(a.herdr_home).expanduser().resolve() if a.herdr_home else _default_herdr_home().resolve()
+    _install_bundle(target, link=a.link, bundle_swarm=not a.no_bundle_swarm)
+    mode = "linked" if a.link else "installed"
+    print(f"swarm: {mode} Herdr bundle ({', '.join(HERDR_MOD_NAMES)} + layout {HERDR_LAYOUT_NAME}) -> {target}")
+    if not a.no_check and not _check_mods(target):
+        sys.exit(1)
+    if a.switch:
+        app = shutil.which("herdr-app")
+        if not app:
+            print("swarm: warning: herdr-app not found on PATH, skipped layout.switch", file=sys.stderr)
+            return
+        env = _herdr_env(target if a.herdr_home else None)
+        sw = subprocess.run([app, "do", "layout.switch", "--name", HERDR_LAYOUT_NAME],
+                            capture_output=True, text=True, env=env)
+        if sw.returncode != 0:
+            sys.exit(f"swarm: layout.switch failed: {(sw.stderr or sw.stdout).strip()}")
+        st = subprocess.run([app, "status"], capture_output=True, text=True, env=env)
+        if st.returncode == 0:
+            try:
+                info = json.loads(st.stdout)
+                errs = info.get("errors") or []
+                print(f"swarm: active layout={info.get('layout')} errors={len(errs)}")
+                if errs:
+                    print(json.dumps(errs, ensure_ascii=False, indent=2), file=sys.stderr)
+                    sys.exit(1)
+            except json.JSONDecodeError:
+                print(st.stdout.strip())
+        else:
+            print(f"swarm: warning: herdr-app status failed: {(st.stderr or st.stdout).strip()}", file=sys.stderr)
+
+
+def cmd_mod_pack(a):
+    out = Path(a.out_dir).expanduser().resolve()
+    _install_bundle(out, link=False, bundle_swarm=not a.no_bundle_swarm)
+    files = sum(1 for p in out.rglob("*") if p.is_file())
+    print(f"swarm: packed portable Herdr bundle ({files} files, no symlinks) -> {out}")
+    print(f"       copy to target machine: cp -R {out}/. ~/.config/herdr-app/")
+    if a.check and not _check_mods(out):
+        sys.exit(1)
+
+
+def cmd_mod_check(a):
+    target = Path(a.herdr_home).expanduser().resolve() if a.herdr_home else _default_herdr_home().resolve()
+    if not _check_mods(target):
+        sys.exit(1)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="swarm", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -797,6 +962,23 @@ def main():
     s = sub.add_parser("kill")
     s.add_argument("name")
     s.set_defaults(fn=cmd_kill)
+    sm = sub.add_parser("mod", help="install, pack, or check the Herdr mod bundle")
+    msub = sm.add_subparsers(dest="mod_cmd", required=True)
+    si = msub.add_parser("install", help="install swarm-board, swarm-tabs, swarm-pane and layout into Herdr")
+    si.add_argument("--link", action="store_true", help="symlink mod sources and swarm/ for local development")
+    si.add_argument("--herdr-home", help="target Herdr app home (default: $HERDR_APP_HOME or ~/.config/herdr-app)")
+    si.add_argument("--no-bundle-swarm", action="store_true", help="do not bundle swarm/ runtime inside mods/swarm-board")
+    si.add_argument("--switch", action="store_true", help="switch running Herdr window to swarm-board layout")
+    si.add_argument("--no-check", action="store_true", help="skip herdr-app check after install")
+    si.set_defaults(fn=cmd_mod_install)
+    sp = msub.add_parser("pack", help="export a self-contained, symlink-free Herdr bundle directory")
+    sp.add_argument("out_dir", help="destination directory for the portable bundle")
+    sp.add_argument("--no-bundle-swarm", action="store_true", help="do not bundle swarm/ runtime inside mods/swarm-board")
+    sp.add_argument("--check", action="store_true", help="run herdr-app check on the packed bundle")
+    sp.set_defaults(fn=cmd_mod_pack)
+    sc = msub.add_parser("check", help="run herdr-app check on installed swarm mods")
+    sc.add_argument("--herdr-home", help="target Herdr app home (default: $HERDR_APP_HOME or ~/.config/herdr-app)")
+    sc.set_defaults(fn=cmd_mod_check)
     a = ap.parse_args()
     a.fn(a)
 
