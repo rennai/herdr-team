@@ -35,5 +35,5 @@
 - **异构交叉审查**：写码主力用 `glm-5.4` / `qwen4-max` 时，审查优先用 `kimi-k3.1-pro`（常规）或 `agy` + `gemini-4-neon-high`（高风险），避免同模型盲区。
 - **可选 `--thinking` 参数**：`swarm start` / `swarm add` 支持 `--thinking <级别>`，不填则使用各 CLI 默认设置（`gemini-4-neon-high` 已自带 High 档位，本机 Codex 默认 `model_reasoning_effort = "high"`）。透传映射：
   - `codex` → `-c model_reasoning_effort=<级别>`
-  - `agy` → `--effort <级别>`
+  - `agy` → Gemini 模型自动映射模型档位后缀（如 `gemini-4-neon-high` + `--thinking xhigh` → `gemini-4-neon-xhigh`，因 `agy` 对 Gemini 模型不接受独立 `--effort`）；非 Gemini 模型透传 `--effort <级别>`
   - `pi` → `--thinking <级别>`

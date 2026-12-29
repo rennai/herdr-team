@@ -301,9 +301,111 @@ def resolve_pi_model(spec, available=None, local_map=None, prefix=None):
     sys.exit(f"swarm: Pi model {spec!r} not found on this machine (sample: {sample}; run `swarm models` to inspect)")
 
 
+def find_agy_bar():
+    """Return executable path to `agy-bar` if installed, else None."""
+    found = shutil.which("agy-bar")
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / "agy-bar"
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def agy_cmd(*args, for_hc=False):
+    """Build argv for invoking `agy`, routing through `agy-bar run --from-hook --` when available."""
+    agy_bar = find_agy_bar()
+    if not agy_bar:
+        return ["agy", *args]
+    prefix = [agy_bar, "run", "--from-hook", "--"]
+    if for_hc and os.name != "nt" and shutil.which("env"):
+        prefix = ["env", "-u", "AGY_BAR_PROXY_WRAPPER", "-u", "AGY_BAR_WRAPPER_PID", *prefix]
+    return [*prefix, *args]
+
+
+AGY_TIER_RE = re.compile(r"-(low|medium|high|xhigh)$", re.I)
+
+
+def resolve_agy_model_and_effort(model, thinking=None):
+    """Normalize `--thinking` for agy: Gemini models encode effort in the slug and reject `--effort`."""
+    if not thinking:
+        return model, None
+    if not model or not model.lower().startswith("gemini"):
+        return model, thinking
+    tier = thinking.strip().lower()
+    if tier == "max":
+        tier = "xhigh"
+    if tier in ("low", "medium", "high", "xhigh") and AGY_TIER_RE.search(model):
+        if model.lower().startswith("gemini-4-carbon-") and tier == "xhigh":
+            tier = "high"
+        return AGY_TIER_RE.sub(f"-{tier}", model), None
+    return model, None
+
+
+def agy_session_settings(cwd=None):
+    """Build session-only `--settings` JSON trusting `cwd` and `HERE` without touching settings.json."""
+    trusted = []
+    cfg = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+    if cfg.exists():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("trustedWorkspaces"), list):
+                trusted.extend(str(p) for p in data["trustedWorkspaces"] if isinstance(p, str))
+        except Exception:
+            pass
+    for path in (cwd, str(HERE)):
+        if not path:
+            continue
+        for candidate in (str(path), str(Path(path).resolve())):
+            if candidate not in trusted:
+                trusted.append(candidate)
+    return json.dumps({"trustedWorkspaces": trusted}, ensure_ascii=False)
+
+
+def codex_sandbox_args():
+    """Choose Codex sandbox flags: honor SWARM_CODEX_SANDBOX or user's danger-full-access, else workspace-write."""
+    mode = os.environ.get("SWARM_CODEX_SANDBOX", "").strip()
+    if not mode:
+        cfg = Path.home() / ".codex" / "config.toml"
+        if cfg.exists():
+            try:
+                for line in cfg.read_text(encoding="utf-8").splitlines():
+                    m = re.match(r'^\s*sandbox_mode\s*=\s*"([^"]+)"', line)
+                    if m:
+                        mode = m.group(1)
+                        break
+            except OSError:
+                pass
+    if mode == "danger-full-access":
+        return ["-s", "danger-full-access"]
+    return ["-s", "workspace-write", "-c", "sandbox_workspace_write.network_access=true"]
+
+
+def codex_trust_args(cwd=None):
+    """Build session-only `-c projects={...}` override trusting `cwd` (and its git root) without mutating config.toml."""
+    if not cwd:
+        return []
+    paths = []
+    resolved = Path(cwd).resolve()
+    for raw in (str(cwd), str(resolved)):
+        if raw not in paths:
+            paths.append(raw)
+    for parent in (resolved, *resolved.parents):
+        if (parent / ".git").exists():
+            p = str(parent)
+            if p not in paths:
+                paths.append(p)
+            break
+    entries = ",".join(f'{json.dumps(p, ensure_ascii=False)}={{trust_level="trusted"}}' for p in paths)
+    return ["-c", f"projects={{{entries}}}"]
+
+
 def list_agy_gemini_models():
+    env = dict(os.environ)
+    env.pop("AGY_BAR_PROXY_WRAPPER", None)
+    env.pop("AGY_BAR_WRAPPER_PID", None)
     try:
-        r = subprocess.run(["agy", "models"], capture_output=True, text=True, timeout=20)
+        r = subprocess.run(agy_cmd("models"), capture_output=True, text=True, timeout=20, env=env)
     except (FileNotFoundError, subprocess.SubprocessError):
         return []
     if r.returncode != 0:
@@ -377,22 +479,29 @@ def cmd_models(a):
         print(f"  model: {c.get('model', '(unset)')}")
         print(f"  model_reasoning_effort: {c.get('model_reasoning_effort', '(unset)')}")
 
+def _build_agy_argv(prompt, model, thinking=None, cwd=None):
+    eff_model, eff_thinking = resolve_agy_model_and_effort(model, thinking)
+    return agy_cmd(
+        "--dangerously-skip-permissions",
+        "--settings", agy_session_settings(cwd),
+        "--add-dir", str(HERE),
+        *(["--model", eff_model] if eff_model else []),
+        *(["--effort", eff_thinking] if eff_thinking else []),
+        "-i", prompt,
+        for_hc=True,
+    )
+
+
 AGENTS = {
     # Each supported CLI is started interactively through hc so `hc send` can wake it for follow-ups.
-    "codex": lambda prompt, model, thinking=None: [
-        "codex", "--no-daemon", "-s", "workspace-write",
+    "codex": lambda prompt, model, thinking=None, cwd=None: [
+        "codex", "--no-daemon", "-a", "never", *codex_sandbox_args(), *codex_trust_args(cwd),
         *(["-m", model] if model else []),
         *(["-c", f"model_reasoning_effort={thinking}"] if thinking else []),
-        "-c", "sandbox_workspace_write.network_access=true", prompt,
+        prompt,
     ],
-    "agy": lambda prompt, model, thinking=None: [
-        "agy",
-        "--add-dir", str(HERE),
-        *(["--model", model] if model else []),
-        *(["--effort", thinking] if thinking else []),
-        "-i", prompt,
-    ],
-    "pi": lambda prompt, model, thinking=None: [
+    "agy": _build_agy_argv,
+    "pi": lambda prompt, model, thinking=None, cwd=None: [
         "pi", "--no-session",
         *(["--model", model] if model else []),
         *(["--thinking", thinking] if thinking else []),
@@ -410,6 +519,8 @@ def cmd_start(a):
     model = a.model or DEFAULT_PM_MODEL.get(a.agent)
     if a.agent == "pi" and model:
         model = resolve_pi_model(model)
+    elif a.agent == "agy" and model and a.thinking:
+        model, _ = resolve_agy_model_and_effort(model, a.thinking)
     cwd = str(Path(a.cwd or os.getcwd()).resolve())
     role_file = HERE / "roles" / f"{LEAD}.md"
     rules = HERE / "RULES.md"
@@ -424,7 +535,7 @@ def cmd_start(a):
         f"全部验收通过后，发 {cmd} post \"@all [done] <总结、验证命令与结果、未完成项>\" 结束任务。"
         f"用户任务需求：{a.brief}"
     )
-    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking)
+    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking, cwd)
     labels = ["--label", f"swarm={BOARD}", "--label", f"swarm.role={LEAD}", "--label", f"swarm.agent={a.agent}"]
     mine = os.environ.get("HC_TERMINAL_ID")
     if mine:  # show the PM in the same Herdr space as the caller
@@ -484,13 +595,15 @@ def cmd_add(a):
         sys.exit(f"swarm: {a.name} is already on the board")
     cwd = str(Path(a.cwd or os.getcwd()).resolve())
     model = resolve_pi_model(a.model) if a.agent == "pi" and a.model else a.model
+    if a.agent == "agy" and model and a.thinking:
+        model, _ = resolve_agy_model_and_effort(model, a.thinking)
     role_file = HERE / "roles" / f"{a.role}.md"
     rules = HERE / "RULES.md"
     cmd = swarm_cmd()
     prompt = (f"你是这个项目团队的 {a.name}（{a.role}）。先读 {rules} 和 {role_file}，照着做。"
               f"看板命令用 {cmd}（完成用 @pm [done]，卡住用 @pm [blocked]）。"
               f"你的任务：{a.brief}")
-    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking)
+    argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking, cwd)
     labels = ["--label", f"swarm={BOARD}", "--label", f"swarm.role={a.role}", "--label", f"swarm.agent={a.agent}"]
     mine = os.environ.get("HC_TERMINAL_ID")
     if mine:  # show the member beside the PM in the Herdr window

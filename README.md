@@ -97,8 +97,8 @@ swarm reset        # 清空看板（不动终端）
 
 ## 各 CLI 在 `hc` 下实测注意事项
 
-- **Codex**：以 `codex --no-daemon -s workspace-write -c sandbox_workspace_write.network_access=true` 启动（支持可选 `-m` 与 `-c model_reasoning_effort=<级别>`）。默认沙盒无法连通 `hc`，所以必须开启 `network_access=true`；信任目录弹窗不回报表状态，`swarm status` / `swarm watch` 会读取终端画面识别卡住。
-- **Antigravity**（`agy --add-dir <swarm目录> -i`）：启动时已自动挂载 `swarm/` 规则目录，跨项目也能直接读取 `RULES.md` / `MODELS.md` / `roles/*.md`；信任目录和首次执行 `swarm` 命令会请求审批，可在 Herdr 侧栏「待审批 → 切过去」批准一次；工作中收到的消息会排队等待当前轮结束。
+- **Codex**：以 `codex --no-daemon -a never` 启动（支持可选 `-m` 与 `-c model_reasoning_effort=<级别>`；交互式 `codex` 暂不支持 `--effort`）。沙箱按 `SWARM_CODEX_SANDBOX` > `~/.codex/config.toml` 中的 `danger-full-access` > 默认 `workspace-write`（自动开启 `network_access=true` 以连通 `hc`）决策，并传入会话级 TOML inline table `-c projects={...}`（覆盖工作目录、`realpath` 与 `.git` 根目录）跳过未信任 Git 仓库弹窗而不改写 `config.toml`；若仍出现信任弹窗，因不回报表状态，`swarm status` / `swarm watch` 会读取终端画面识别卡住。
+- **Antigravity**：检测到 `agy-bar` 可执行时自动走 `agy-bar run --from-hook --`（前置剥离 `AGY_BAR_PROXY_WRAPPER` / `AGY_BAR_WRAPPER_PID` 防递归报错，未安装时回退原始 `agy`），并传入 `--dangerously-skip-permissions`、会话级 `--settings`（临时合并 `trustedWorkspaces`，不改写 `settings.json`）与 `--add-dir <swarm目录> -i`；Gemini 模型传 `--thinking` 时自动映射为模型档位后缀（避免 `--effort` 报错）；跨项目也能直接读取 `RULES.md` / `MODELS.md` / `roles/*.md`，工作中收到的消息会排队等待当前轮结束。
 - **Pi**：以交互式常驻会话启动（`pi --no-session`，**不使用 `--print`**），确保后续 `@名字` 唤醒可以持续多轮协作。支持 `--model` 与 `--thinking`。
 - **重新拉起已退出的成员**：已退出的成员仍保留在看板名单里，先 `swarm kill <名字>`，再重新 `swarm add`。
 
