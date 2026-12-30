@@ -3,12 +3,14 @@
 // tree relationship graph with a replay bar: rounded-rectangle member cards arranged in a
 // tree under the PM, animated connection ports with breathing/ripple rings, smooth curved
 // connector lines, and comet-trail flight animations whenever members send messages.
-// The channel is an hc shared document; the panel reads it through the `team` tool and
-// sleeps in `team wait` until somebody posts, so it costs nothing while quiet.
+// Each workspace maps to an hc shared document mirrored atomically to
+// ~/.config/herdr-team/workspaces/<id>.json. Local Spaces are watched natively
+// with watchFolder + readTextFile (zero persistent Python subprocesses); active
+// remote Spaces poll their remote mirror every ~2s.
 
 import { View, div, image, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, Slider, SliderTrack, SliderIndicator, SliderThumb, SliderState } from "gpui-base";
-import { exec, appHome, terminals, theme, run, checking, window as hostWindow, props as hostProps } from "herdr";
+import { exec, appHome, home, spaces, terminals, theme, run, checking, watchFolder, readTextFile, window as hostWindow, props as hostProps } from "herdr";
 
 const VENDOR = { codex: "#10A37F", agy: "#4285F4", pi: "#A855F7" };
 const VENDOR_NAME = { codex: "Codex", agy: "Antigravity", pi: "Pi" };
@@ -284,6 +286,64 @@ function progress(members, posts) {
   return p;
 }
 
+const shortWorkspaceId = (id) => {
+  const s = String(id ?? "");
+  return /^sp[0-9a-f]{8,}$/i.test(s) ? s.slice(2, 8) : s.slice(0, 8);
+};
+const safeWorkspaceId = (id) => String(id ?? "").replace(/[^A-Za-z0-9._-]/g, "_");
+const stripMachinePrefix = (id, machine) =>
+  (machine && typeof id === "string" && id.startsWith(`${machine}/`)) ? id.slice(machine.length + 1) : (id ?? "");
+const qualifyTerminal = (addr, machine) => {
+  if (!addr) return null;
+  if (!machine || addr.includes("/")) return addr;
+  return `${machine}/${addr}`;
+};
+const fileStem = (p) => {
+  const s = String(p ?? "");
+  const slash = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  const name = slash >= 0 ? s.slice(slash + 1) : s;
+  return name.endsWith(".json") ? name.slice(0, -5) : "";
+};
+
+function resolveTargetSpace(pinnedWorkspace) {
+  if (pinnedWorkspace) {
+    return {
+      key: `ws:${pinnedWorkspace}`,
+      localSpaceId: pinnedWorkspace,
+      machine: null,
+      cwd: null,
+      label: pinnedWorkspace,
+      branch: null,
+      duplicateCount: 1,
+      duplicateOrdinal: 0,
+      distinctBranch: null,
+    };
+  }
+  const all = spaces();
+  const sp = all.find((s) => s.active) ?? all[0] ?? null;
+  if (!sp) return null;
+  const machine = sp.machine ?? null;
+  const localSpaceId = stripMachinePrefix(sp.id, machine);
+  const label = sp.name || localSpaceId;
+  const sameName = all.filter((s) => (s.machine ?? null) === machine && (s.name || stripMachinePrefix(s.id, s.machine ?? null)) === label);
+  const duplicateCount = sameName.length;
+  const duplicateOrdinal = duplicateCount > 1 ? sameName.findIndex((s) => s.id === sp.id) + 1 : 0;
+  const distinctBranch = duplicateCount > 1 && sp.branch && sameName.some((s) => s.id !== sp.id && s.branch !== sp.branch)
+    ? sp.branch
+    : null;
+  return {
+    key: sp.id,
+    localSpaceId,
+    machine,
+    cwd: sp.folder || null,
+    label,
+    branch: sp.branch || null,
+    duplicateCount,
+    duplicateOrdinal,
+    distinctBranch,
+  };
+}
+
 export default class TeamPanel extends View {
   init(given, cx) {
     const props = { ...(hostProps() ?? {}), ...(given ?? {}) };
@@ -291,89 +351,66 @@ export default class TeamPanel extends View {
     this.teamCandidates = [...new Set([props.team, bundled, "team"].filter(Boolean))];
     this.team = this.teamCandidates[0];
     this.teamResolved = false;
-    this.board = null;
-    this.error = null;
+    this.pinnedWorkspace = typeof props.workspace === "string" && props.workspace.trim() ? props.workspace.trim() : null;
+    this.workspacesDir = `${home()}/.config/herdr-team/workspaces`;
+    this.slots = new Map();
+    this.activeKey = null;
+    this.remoteHomes = new Map();
+    this.folderWatch = null;
+    this.closed = false;
     this.tab = props.tab ?? "graph";
     this.mode = "graph";     // graph | mentions
-    this.cursor = Number.isInteger(props.cursor) ? props.cursor : null; // null = live, else how many posts are shown
-    this.playing = false;
+    this.initialCursor = Number.isInteger(props.cursor) ? props.cursor : null;
     this.pacing = "even";    // even | real
     this.speed = 1;
     this.icons = {};         // agent -> program icon, remembered from a live terminal
-    this.slider = null;
-    this.sliderMax = -1;
     this.width = 480;
-    this.flight = null;      // {seq, start}: the post whose message packet is in flight / arriving
-    this.flying = false;
+    this.copiedWs = null;
+    this.copyTimer = null;
 
     if (checking()) return;
 
-    cx.spawn(async (cx) => {
-      let first = true;
-      for (;;) {
-        let version = -1;
-        try {
-          const r = await this.readBoard();
-          if (r.code === 0) {
-            const before = this.board?.posts?.length ?? 0;
-            this.board = JSON.parse(r.stdout);
-            this.error = null;
-            const posts = this.board.posts ?? [];
-            version = this.board.version;
-            this.syncSlider(posts.length);
-            if (!first && this.cursor == null && posts.length > before) this.fly(posts[posts.length - 1], cx);
-            first = false;
-          } else {
-            this.error = (r.stderr || r.stdout).trim().slice(0, 300);
-          }
-        } catch (e) {
-          this.error = String(e.message ?? e).slice(0, 300);
-        }
-        cx.notify();
-        if (this.error) { await cx.sleep(5000); continue; }
-        try {
-          // Any write, not only a new post: a reset, a member joining or leaving, a delivery mark.
-          await exec(this.team, ["wait", "--version", String(version), "--timeout", "290"], { timeout: 300000 });
-        } catch {
-          await cx.sleep(3000);
-        }
-      }
-    });
+    this.startLocalWatch(cx);
+    this.syncActiveSpace(cx);
 
-    // Unified tick: drives replay playback, gentle port/route animations on the graph tab,
-    // and 1s live status refreshes on other tabs.
-    let wait = 0;
+    // Unified tick: drives active-slot replay playback, gentle port/route animations
+    // on the graph tab, ~1s live status refreshes, and ~2s remote mirror polls.
     let tickCount = 0;
     cx.timer.every(60, (cx) => {
-      if (hostWindow()?.visible === false) return;
+      if (this.closed || hostWindow()?.visible === false) return;
       tickCount++;
+      const slot = this.activeSlot();
       let shouldNotify = false;
 
-      if (this.playing) {
-        const posts = this.board?.posts ?? [];
-        const at = this.cursor ?? posts.length;
+      if (slot?.playing) {
+        const posts = slot.board?.posts ?? [];
+        const at = slot.cursor ?? posts.length;
         if (at >= posts.length) {
-          this.playing = false;
-          this.cursor = null;
-          this.slider?.set_value(posts.length);
+          slot.playing = false;
+          slot.cursor = null;
+          slot.slider?.set_value(posts.length);
           shouldNotify = true;
         } else {
-          wait -= 60 * this.speed;
-          if (wait <= 0) {
-            this.cursor = at + 1;
-            this.slider?.set_value(this.cursor);
-            this.fly(posts[this.cursor - 1], cx);
-            const gap = posts[this.cursor] && posts[this.cursor - 1]
-              ? (ms(posts[this.cursor].at) - ms(posts[this.cursor - 1].at)) / 60
+          slot.playWait -= 60 * this.speed;
+          if (slot.playWait <= 0) {
+            slot.cursor = at + 1;
+            slot.slider?.set_value(slot.cursor);
+            this.fly(slot, posts[slot.cursor - 1], cx);
+            const gap = posts[slot.cursor] && posts[slot.cursor - 1]
+              ? (ms(posts[slot.cursor].at) - ms(posts[slot.cursor - 1].at)) / 60
               : 900;
-            wait = this.pacing === "even" ? 1350 : Math.min(4000, Math.max(450, gap || 1350));
+            slot.playWait = this.pacing === "even" ? 1350 : Math.min(4000, Math.max(450, gap || 1350));
             shouldNotify = true;
           }
         }
       }
 
+      if (slot?.machine && tickCount % 33 === 0) {
+        this.loadRemoteSlot(slot, cx, { fromPoll: true });
+      }
+
       // Smooth port pulse & residual route glow when viewing the relationship graph
-      if (this.tab === "graph" && !this.flying) {
+      if (this.tab === "graph" && !slot?.flying) {
         shouldNotify = true;
       } else if (tickCount % 16 === 0) {
         // ~1s refresh for clocks, live terminal states, and approval banner on other tabs
@@ -384,17 +421,304 @@ export default class TeamPanel extends View {
     });
   }
 
-  async readBoard() {
+  close() {
+    this.closed = true;
+    this.folderWatch?.cancel();
+    this.folderWatch = null;
+    this.copyTimer?.cancel();
+    this.copyTimer = null;
+  }
+
+  activeSlot() {
+    return this.activeKey ? this.slots.get(this.activeKey) ?? null : null;
+  }
+
+  ensureSlot(target) {
+    let slot = this.slots.get(target.key);
+    if (!slot) {
+      slot = {
+        key: target.key,
+        localSpaceId: target.localSpaceId,
+        machine: target.machine,
+        cwd: target.cwd,
+        label: target.label,
+        branch: target.branch ?? null,
+        duplicateCount: target.duplicateCount ?? 1,
+        duplicateOrdinal: target.duplicateOrdinal ?? 0,
+        distinctBranch: target.distinctBranch ?? null,
+        board: null,
+        error: null,
+        version: -1,
+        initialized: false,
+        loading: false,
+        fallbackChecked: false,
+        cursor: this.initialCursor,
+        playing: false,
+        playWait: 0,
+        flight: null,
+        flying: false,
+        slider: null,
+        sliderMax: -1,
+        lastShownSeq: 0,
+      };
+      this.initialCursor = null;
+      this.slots.set(target.key, slot);
+    } else {
+      slot.localSpaceId = target.localSpaceId;
+      slot.machine = target.machine;
+      slot.cwd = target.cwd;
+      slot.label = target.label;
+      slot.branch = target.branch ?? null;
+      slot.duplicateCount = target.duplicateCount ?? 1;
+      slot.duplicateOrdinal = target.duplicateOrdinal ?? 0;
+      slot.distinctBranch = target.distinctBranch ?? null;
+    }
+    return slot;
+  }
+
+  syncActiveSpace(cx) {
+    const target = resolveTargetSpace(this.pinnedWorkspace);
+    if (!target) return null;
+    const prev = this.activeSlot();
+    const slot = this.ensureSlot(target);
+    const switched = prev?.key !== slot.key;
+    if (switched) {
+      if (prev) prev.playing = false;
+      this.activeKey = slot.key;
+    }
+    if (!checking() && !slot.initialized && !slot.loading) {
+      if (slot.machine) {
+        this.loadRemoteSlot(slot, cx, { fromPoll: false });
+      } else {
+        this.loadLocalSlot(slot, cx, { allowFallback: true, fromWatch: false });
+      }
+    }
+    return slot;
+  }
+
+  applyBoard(slot, data, cx, { allowFly = true } = {}) {
+    if (!data || typeof data !== "object") return;
+    const incomingVer = Number.isInteger(data.version) ? data.version : -1;
+    if (slot.initialized && slot.board && incomingVer >= 0 && slot.version >= 0) {
+      if (incomingVer < slot.version) return;
+      if (incomingVer === slot.version) return;
+    }
+    const posts = Array.isArray(data.posts) ? data.posts : [];
+    const newLastSeq = posts.length ? (posts[posts.length - 1].seq ?? 0) : 0;
+    const shouldFly = allowFly
+      && this.activeKey === slot.key
+      && slot.initialized
+      && slot.cursor == null
+      && newLastSeq > slot.lastShownSeq
+      && posts.length > 0;
+
+    slot.board = {
+      workspace: data.workspace ?? slot.localSpaceId,
+      version: incomingVer,
+      title: data.title ?? "",
+      cwd: data.cwd ?? "",
+      members: data.members && typeof data.members === "object" ? data.members : {},
+      posts,
+    };
+    slot.version = incomingVer;
+    slot.error = null;
+    slot.initialized = true;
+    slot.lastShownSeq = newLastSeq;
+
+    if (posts.length === 0) {
+      slot.flight = null;
+      slot.cursor = null;
+      slot.playing = false;
+    } else if (slot.cursor != null && slot.cursor > posts.length) {
+      slot.cursor = null;
+      slot.playing = false;
+    }
+
+    this.syncSlider(slot, posts.length);
+    if (shouldFly) this.fly(slot, posts[posts.length - 1], cx);
+    if (this.activeKey === slot.key) cx.notify();
+  }
+
+  clearSlotBoard(slot, cx) {
+    slot.board = null;
+    slot.error = null;
+    slot.version = -1;
+    slot.lastShownSeq = 0;
+    slot.cursor = null;
+    slot.playing = false;
+    slot.flight = null;
+    slot.initialized = true;
+    this.syncSlider(slot, 0);
+    if (this.activeKey === slot.key) cx.notify();
+  }
+
+  startLocalWatch(cx) {
+    cx.spawn(async (cx) => {
+      let ensuredDir = false;
+      while (!this.closed) {
+        try {
+          const watch = watchFolder(this.workspacesDir);
+          this.folderWatch = watch;
+          const paths = await watch;
+          if (this.folderWatch === watch) this.folderWatch = null;
+          if (this.closed) break;
+          if (paths && paths.length) this.handleWatchPaths(paths, cx);
+        } catch {
+          this.folderWatch = null;
+          if (this.closed) break;
+          if (!ensuredDir) {
+            ensuredDir = true;
+            await exec("mkdir", ["-p", this.workspacesDir], { timeout: 5000 }).catch(() => {});
+          } else {
+            await cx.sleep(2000);
+          }
+        }
+      }
+    });
+  }
+
+  handleWatchPaths(paths, cx) {
+    const rootNorm = this.workspacesDir.replace(/\/+$/, "");
+    let refreshAll = false;
+    const changed = new Set();
+    for (const raw of paths) {
+      const p = String(raw ?? "").replace(/\/+$/, "");
+      if (!p) continue;
+      if (p === rootNorm) {
+        refreshAll = true;
+        break;
+      }
+      if (!p.endsWith(".json")) continue;
+      const stem = fileStem(p);
+      if (stem) changed.add(stem);
+    }
+    for (const slot of this.slots.values()) {
+      if (slot.machine) continue;
+      if (refreshAll || changed.has(safeWorkspaceId(slot.localSpaceId))) {
+        this.loadLocalSlot(slot, cx, { allowFallback: false, fromWatch: true });
+      }
+    }
+  }
+
+  loadLocalSlot(slot, cx, { allowFallback = false, fromWatch = false } = {}) {
+    if (slot.loading && !fromWatch) return;
+    slot.loading = true;
+    const mirrorPath = `${this.workspacesDir}/${safeWorkspaceId(slot.localSpaceId)}.json`;
+    cx.spawn(async (cx) => {
+      try {
+        const text = await readTextFile(mirrorPath).catch(() => null);
+        if (this.closed) return;
+        if (text) {
+          try {
+            const parsed = JSON.parse(text);
+            this.applyBoard(slot, parsed, cx, { allowFly: fromWatch });
+            return;
+          } catch {
+            // Transient or corrupted mirror; ignore and wait for next atomic write.
+          }
+        }
+        if (fromWatch && text === null) {
+          this.clearSlotBoard(slot, cx);
+          return;
+        }
+        if (allowFallback && !slot.fallbackChecked) {
+          slot.fallbackChecked = true;
+          try {
+            const r = await this.readBoardViaCli(slot.localSpaceId);
+            if (this.closed) return;
+            if (r.code === 0) {
+              const parsed = JSON.parse(r.stdout);
+              if (parsed && (parsed.version > 0 || (parsed.posts?.length ?? 0) > 0 || Object.keys(parsed.members ?? {}).length > 0)) {
+                this.applyBoard(slot, parsed, cx, { allowFly: false });
+              } else {
+                slot.error = null;
+                slot.initialized = true;
+                if (this.activeKey === slot.key) cx.notify();
+              }
+            } else {
+              slot.error = (r.stderr || r.stdout).trim().slice(0, 300) || null;
+              slot.initialized = true;
+              if (this.activeKey === slot.key) cx.notify();
+            }
+          } catch (e) {
+            slot.error = String(e.message ?? e).slice(0, 300);
+            slot.initialized = true;
+            if (this.activeKey === slot.key) cx.notify();
+          }
+          return;
+        }
+        if (!slot.initialized) {
+          slot.initialized = true;
+          if (this.activeKey === slot.key) cx.notify();
+        }
+      } finally {
+        slot.loading = false;
+      }
+    });
+  }
+
+  async resolveRemoteHome(machine) {
+    if (this.remoteHomes.has(machine)) return this.remoteHomes.get(machine);
+    const r = await exec("sh", ["-lc", 'printf %s "$HOME"'], { on: machine, timeout: 10000 });
+    const dir = r.code === 0 ? r.stdout.trim() : "";
+    if (dir) {
+      this.remoteHomes.set(machine, dir);
+      return dir;
+    }
+    throw new Error(`无法获取远端机器 ${machine} 的 HOME 目录`);
+  }
+
+  loadRemoteSlot(slot, cx, { fromPoll = false } = {}) {
+    if (slot.loading || !slot.machine) return;
+    slot.loading = true;
+    const machine = slot.machine;
+    const wsFile = `${safeWorkspaceId(slot.localSpaceId)}.json`;
+    cx.spawn(async (cx) => {
+      try {
+        const remoteHome = await this.resolveRemoteHome(machine);
+        if (this.closed) return;
+        const path = `${remoteHome.replace(/\/+$/, "")}/.config/herdr-team/workspaces/${wsFile}`;
+        const text = await readTextFile(path, { on: machine }).catch(() => null);
+        if (this.closed) return;
+        if (text) {
+          try {
+            const parsed = JSON.parse(text);
+            this.applyBoard(slot, parsed, cx, { allowFly: fromPoll });
+            return;
+          } catch {
+            // Wait for next poll.
+          }
+        } else if (fromPoll && slot.board) {
+          this.clearSlotBoard(slot, cx);
+          return;
+        }
+        slot.error = null;
+        if (!slot.initialized) {
+          slot.initialized = true;
+          if (this.activeKey === slot.key) cx.notify();
+        }
+      } catch (e) {
+        if (!fromPoll) slot.error = String(e.message ?? e).slice(0, 300);
+        slot.initialized = true;
+        if (this.activeKey === slot.key) cx.notify();
+      } finally {
+        slot.loading = false;
+      }
+    });
+  }
+
+  async readBoardViaCli(wsId) {
+    const args = ["read", "--json", "--workspace", wsId];
     if (this.teamResolved) {
       try {
-        return await exec(this.team, ["read", "--json"], { timeout: 30000 });
+        return await exec(this.team, args, { timeout: 15000 });
       } catch {
         this.teamResolved = false;
       }
     }
     for (const cmd of this.teamCandidates) {
       try {
-        const r = await exec(cmd, ["read", "--json"], { timeout: 30000 });
+        const r = await exec(cmd, args, { timeout: 15000 });
         this.team = cmd;
         this.teamResolved = true;
         return r;
@@ -405,62 +729,65 @@ export default class TeamPanel extends View {
     throw new Error(`未找到 team 命令（已尝试 ${this.teamCandidates.join("、")}）。请运行 team mod install 或将 team 加入 PATH。`);
   }
 
-  syncSlider(n) {
-    if (n === this.sliderMax) return;
-    this.sliderMax = n;
-    this.slider = SliderState.new({ min: 0, max: Math.max(1, n), step: 1, value: this.cursor ?? n });
-    this.slider.on("change", (v, cx) => {
+  syncSlider(slot, n) {
+    if (n === slot.sliderMax) return;
+    slot.sliderMax = n;
+    slot.slider = SliderState.new({ min: 0, max: Math.max(1, n), step: 1, value: slot.cursor ?? n });
+    slot.slider.on("change", (v, cx) => {
       const k = Math.round(Number(v));
-      this.cursor = k >= (this.board?.posts?.length ?? 0) ? null : k;
-      this.playing = false;
-      const posts = this.board?.posts ?? [];
-      if (k > 0 && posts[k - 1]) this.fly(posts[k - 1], cx);
+      const posts = slot.board?.posts ?? [];
+      slot.cursor = k >= posts.length ? null : k;
+      slot.playing = false;
+      if (k > 0 && posts[k - 1]) this.fly(slot, posts[k - 1], cx);
       cx.notify();
     });
   }
 
   // Send a post's comet packet on its way at ~30fps through flight + arrival ripple.
-  fly(post, cx) {
-    if (!post) return;
-    this.flight = { seq: post.seq, start: Date.now() };
-    if (this.flying) return;
-    this.flying = true;
+  fly(slot, post, cx) {
+    if (!slot || !post) return;
+    slot.flight = { seq: post.seq, start: Date.now() };
+    if (slot.flying) return;
+    slot.flying = true;
     cx.spawn(async (cx) => {
-      while (this.flight && Date.now() - this.flight.start < FLIGHT_MS + ARRIVAL_MS + 100) {
+      while (!this.closed && slot.flight && Date.now() - slot.flight.start < FLIGHT_MS + ARRIVAL_MS + 100) {
         await cx.sleep(33);
-        cx.notify();
+        if (this.activeKey === slot.key) cx.notify();
       }
-      this.flying = false;
-      cx.notify();
+      slot.flying = false;
+      if (this.activeKey === slot.key) cx.notify();
     });
   }
 
-  seek(k, cx, fly) {
-    const posts = this.board?.posts ?? [];
+  seek(slot, k, cx, fly) {
+    if (!slot) return;
+    const posts = slot.board?.posts ?? [];
     const n = posts.length;
-    this.cursor = k >= n ? null : Math.max(0, k);
-    this.playing = false;
-    this.slider?.set_value(this.cursor ?? n);
-    const active = this.cursor == null ? posts[n - 1] : posts[this.cursor - 1];
-    if (fly && active) this.fly(active, cx);
+    slot.cursor = k >= n ? null : Math.max(0, k);
+    slot.playing = false;
+    slot.slider?.set_value(slot.cursor ?? n);
+    const active = slot.cursor == null ? posts[n - 1] : posts[slot.cursor - 1];
+    if (fly && active) this.fly(slot, active, cx);
     cx.notify();
   }
 
-  replayPost(seq, cx) {
-    const posts = this.board?.posts ?? [];
+  replayPost(slot, seq, cx) {
+    if (!slot) return;
+    const posts = slot.board?.posts ?? [];
     const idx = posts.findIndex((p) => p.seq === seq);
     if (idx < 0) return;
-    if (this.cursor == null && idx === posts.length - 1) {
-      this.fly(posts[idx], cx);
+    if (slot.cursor == null && idx === posts.length - 1) {
+      this.fly(slot, posts[idx], cx);
       cx.notify();
       return;
     }
-    this.seek(idx + 1, cx, true);
+    this.seek(slot, idx + 1, cx, true);
   }
 
-  goTo(terminal) {
-    if (!terminal) return;
-    Promise.resolve(run("pane.focus", { terminal })).catch(() => run("terminal.peek", { terminal }));
+  goTo(terminal, machine) {
+    const addr = qualifyTerminal(terminal, machine);
+    if (!addr) return;
+    Promise.resolve(run("pane.focus", { terminal: addr })).catch(() => run("terminal.peek", { terminal: addr }));
   }
 
   // ---- pieces ----
@@ -474,27 +801,86 @@ export default class TeamPanel extends View {
       .child((agent ?? "?").slice(0, 1).toUpperCase());
   }
 
-  liveState(m, live) {
+  liveState(m, live, machine = null) {
     if (!m) return "live";
     if (m.state === "killed") return "killed";
-    const term = m.terminal ? live.get(m.terminal) : null;
+    const addr = qualifyTerminal(m.terminal, machine);
+    const term = addr ? live.get(addr) : null;
     if (term?.program?.icon && !this.icons[m.agent]) this.icons[m.agent] = term.program;
     return term ? (term.status || term.state) : m.terminal ? "gone" : (m.state || "live");
   }
 
-  header(t, b) {
+  copyWorkspaceId(wsId, cx) {
+    if (!wsId) return;
+    cx.write_to_clipboard(wsId);
+    this.copiedWs = wsId;
+    this.copyTimer?.cancel();
+    this.copyTimer = cx.timer.after(1200, (cx) => {
+      this.copyTimer = null;
+      this.copiedWs = null;
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  wsDisambigBadge(t, slot) {
+    if (!slot || (slot.duplicateCount ?? 0) <= 1) return null;
+    const wsId = slot.localSpaceId || "";
+    const shortId = shortWorkspaceId(wsId);
+    const isCopied = this.copiedWs === wsId;
+    const text = isCopied
+      ? `✓ ${shortId}`
+      : slot.distinctBranch
+        ? `${slot.distinctBranch} · ${shortId}`
+        : `#${slot.duplicateOrdinal} · ${shortId}`;
+    const tip = [
+      `工作空间 ID：${wsId}`,
+      slot.cwd ? `目录：${slot.cwd}` : null,
+      "点击复制完整工作空间 ID（用于 team -w）",
+    ].filter(Boolean).join("\n");
+    return h_flex().id("ws-disambig").flex_none().h(18).px(6).items_center().rounded(5)
+      .max_w(160)
+      .bg(isCopied ? `${t.accent}24` : t.hover)
+      .text_size(11).font_medium()
+      .text_color(isCopied ? t.accent : t.muted)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.selected ?? t.hover).text_color(t.foreground))
+      .tooltip(tip).accessibility_label(tip)
+      .on_click((_e, cx) => {
+        cx.stop_propagation();
+        this.copyWorkspaceId(wsId, cx);
+      })
+      .child(div().min_w(0).truncate().child(text));
+  }
+
+  header(t, slot) {
+    const b = slot?.board;
     const members = b?.members ?? {};
     const vendors = [...new Set(Object.values(members).map((m) => m.agent).filter(Boolean))];
     const count = Object.keys(members).length;
+    const wsLabel = slot?.label || slot?.localSpaceId || "";
+    const title = (b?.title || "").trim();
+    const hasDistinctTitle = Boolean(title && title !== wsLabel);
+    const badge = this.wsDisambigBadge(t, slot);
+    if (!hasDistinctTitle && count === 0) {
+      return h_flex().px(18).pt(14).pb(8).gap(8).items_center()
+        .child(div().min_w(0).truncate().text_size(15.5).font_semibold().line_height("22px")
+          .text_color(t.foreground).child(wsLabel || "未启动团队"))
+        .when(!!badge, (el) => el.child(badge))
+        .child(div().flex_1())
+        .child(this.liveBadge(t, "live-head", slot));
+    }
     return v_flex().px(18).pt(14).pb(6).gap(6)
       .child(h_flex().gap(8).items_center()
-        .child(div().text_size(11.5).font_semibold().text_color(t.dim).child("TEAM"))
-        .when(vendors.length > 0, (el) => el.child(h_flex().gap(3).items_center().children(vendors.map((a) => this.icon(a, 14)))))
-        .when(count > 0, (el) => el.child(div().text_size(11.5).text_color(t.dim)
+        .when(!!wsLabel, (el) => el.child(div().max_w(160).min_w(0).truncate().text_size(11.5).font_semibold().text_color(t.muted).child(wsLabel)))
+        .when(!!badge, (el) => el.child(badge))
+        .when(vendors.length > 0, (el) => el.child(h_flex().gap(3).items_center().flex_none().children(vendors.map((a) => this.icon(a, 14)))))
+        .when(count > 0, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim)
           .child(vendors.length > 1 ? `${vendors.length} 家 · ${count} 位成员` : `${count} 位成员`)))
         .child(div().flex_1())
-        .child(this.liveBadge(t, "live-head")))
-      .child(div().text_size(15.5).font_semibold().line_height("22px").text_color(t.foreground).child(b?.title || "Team"));
+        .child(this.liveBadge(t, "live-head", slot)))
+      .when(hasDistinctTitle, (el) =>
+        el.child(div().text_size(15.5).font_semibold().line_height("22px").text_color(t.foreground).child(title)));
   }
 
   tabs(t, nPosts, nMembers) {
@@ -513,20 +899,20 @@ export default class TeamPanel extends View {
       .child(tab("graph", "关系"));
   }
 
-  liveBadge(t, id) {
-    const live = this.cursor == null;
+  liveBadge(t, id, slot) {
+    const live = slot?.cursor == null;
     const tip = live ? "当前为实时状态" : "回到最新实时状态";
-    return h_flex().id(id).gap(6).items_center().cursor_pointer()
+    return h_flex().id(id).flex_none().gap(6).items_center().cursor_pointer()
       .tooltip(tip).accessibility_label(tip)
-      .on_click((_, cx) => this.seek(Infinity, cx))
+      .on_click((_, cx) => this.seek(slot, Infinity, cx))
       .child(div().w(7).h(7).rounded(4).bg(live ? LIVE : t.dim))
       .child(div().text_size(12.5).text_color(live ? t.foreground : t.muted).child(live ? "Live" : "回到 Live"));
   }
 
   // Who is waiting for you to approve something; a click takes you to their terminal.
-  waiting(t, members, live, dark) {
-    if (this.cursor != null) return null;
-    const who = Object.entries(members).filter(([, m]) => this.liveState(m, live) === "blocked");
+  waiting(t, slot, members, live, dark) {
+    if (slot?.cursor != null) return null;
+    const who = Object.entries(members).filter(([, m]) => this.liveState(m, live, slot.machine) === "blocked");
     if (!who.length) return null;
     const on = Math.floor(Date.now() / 650) % 2 === 0;
     const fill = dark ? AMBER_DARK_FILL : AMBER_FILL;
@@ -534,7 +920,7 @@ export default class TeamPanel extends View {
     return v_flex().gap(6).px(16).pt(10).children(who.map(([n, m]) =>
       h_flex().id(`wait-${n}`).gap(10).items_center().px(12).py(9).rounded(10).bg(fill).border_1().border_color(AMBER)
         .cursor_pointer().hover((s) => s.bg(hoverFill))
-        .on_click(() => this.goTo(m.terminal))
+        .on_click(() => this.goTo(m.terminal, slot.machine))
         .child(div().w(8).h(8).rounded(4).bg(AMBER).opacity(on ? 1 : 0.3))
         .child(this.icon(m.agent, 18))
         .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(`${roleOf(members, n)}在等你同意`))
@@ -812,7 +1198,8 @@ export default class TeamPanel extends View {
     return els;
   }
 
-  graph(t, b, posts, live, dark) {
+  graph(t, slot, posts, live, dark) {
+    const b = slot?.board;
     const members = b?.members ?? {};
     const names = ordered(members);
     const ghosts = Math.max(0, 3 - names.length);
@@ -821,12 +1208,12 @@ export default class TeamPanel extends View {
     names.slice(0, layout.slots.length).forEach((n, i) => { nodeMap[n] = layout.slots[i]; });
 
     const prog = progress(members, posts);
-    const replay = this.cursor != null;
+    const replay = slot?.cursor != null;
     const graphMode = this.mode === "graph";
     const last = posts[posts.length - 1];
     const now = Date.now();
-    const isTrackedFlight = !!(this.flight && last && this.flight.seq === last.seq);
-    const elapsed = isTrackedFlight ? Math.max(0, now - this.flight.start) : FLIGHT_MS + ARRIVAL_MS + 1;
+    const isTrackedFlight = !!(slot?.flight && last && slot.flight.seq === last.seq);
+    const elapsed = isTrackedFlight ? Math.max(0, now - slot.flight.start) : FLIGHT_MS + ARRIVAL_MS + 1;
     const flyingNow = isTrackedFlight && elapsed < FLIGHT_MS;
     const arrivalP = isTrackedFlight && elapsed >= FLIGHT_MS && elapsed <= FLIGHT_MS + ARRIVAL_MS
       ? (elapsed - FLIGHT_MS) / ARRIVAL_MS
@@ -846,7 +1233,7 @@ export default class TeamPanel extends View {
       if (!flyingNow && to.includes(n)) return activeMsgColor;
       return null;
     };
-    const stateOf = (n) => (replay ? (prog[n]?.open > 0 ? "working" : "idle") : this.liveState(members[n], live));
+    const stateOf = (n) => (replay ? (prog[n]?.open > 0 ? "working" : "idle") : this.liveState(members[n], live, slot?.machine));
 
     const canvasBg = t.surface ?? t.background ?? (dark ? "#14171C" : "#F5F7FA");
     const treeLineColor = dark ? "#3A4252" : "#CBD3DF";
@@ -923,7 +1310,7 @@ export default class TeamPanel extends View {
         look,
         graphMode && total ? settled / total : 0,
         this.pmBody(t, cap, leadState, settled, total, closed, dark),
-        cap.terminal ? () => this.goTo(cap.terminal) : null,
+        cap.terminal ? () => this.goTo(cap.terminal, slot?.machine) : null,
         dark,
         t,
       ));
@@ -945,7 +1332,7 @@ export default class TeamPanel extends View {
         look,
         graphMode && pg.given ? pg.settled / pg.given : 0,
         this.memberBody(t, members, n, pg, st, dark),
-        members[n]?.terminal ? () => this.goTo(members[n].terminal) : null,
+        members[n]?.terminal ? () => this.goTo(members[n].terminal, slot?.machine) : null,
         dark,
         t,
       ));
@@ -1016,14 +1403,14 @@ export default class TeamPanel extends View {
       .child(h_flex().gap(6).items_center().child(swatch(AMBER, [5, 4])).child(div().text_size(12).text_color(t.muted).child("待审批")));
 
     return v_flex().id("graph").flex_1().min_h(0).overflow_y_scrollbar()
-      .child(this.replayBar(t, b, members))
+      .child(this.replayBar(t, slot, members))
       .child(h_flex().justify_center().pt(8).pb(2).child(canvas))
-      .child(this.feed(t, members, posts, this.banner ? 2 : 3, dark))
+      .child(this.feed(t, slot, members, posts, this.banner ? 2 : 3, dark))
       .when(graphMode, (el) => el.child(legend));
   }
 
   // The last few posts, newest first, with a bar in the sender's colour. Click one to replay its flight animation.
-  feed(t, members, posts, rows = 3, dark = false) {
+  feed(t, slot, members, posts, rows = 3, dark = false) {
     const recent = posts.slice(-rows).reverse();
     if (!recent.length) return div().px(18).pt(10).text_size(12.5).text_color(t.dim).child("PM 启动后，对话会出现在这里。");
     const doneBg = dark ? GREEN_DARK_FILL : GREEN_FILL;
@@ -1035,7 +1422,7 @@ export default class TeamPanel extends View {
         return h_flex().id(`feed-${p.seq}`).gap(10).items_center().px(10).py(8).rounded(9).bg(t.background)
           .border_1().border_color(p.done ? GREEN : t.border).opacity(i === 0 ? 1 : 0.72)
           .cursor_pointer().hover((s) => s.bg(t.hover))
-          .on_click((_, cx) => this.replayPost(p.seq, cx))
+          .on_click((_, cx) => this.replayPost(slot, p.seq, cx))
           .child(div().w(3).h(32).rounded(2).bg(color).flex_none())
           .child(v_flex().flex_1().min_w(0).gap(2)
             .child(h_flex().gap(6).items_center()
@@ -1049,12 +1436,12 @@ export default class TeamPanel extends View {
       }));
   }
 
-  replayBar(t, b, members) {
-    const all = b?.posts ?? [];
+  replayBar(t, slot, members) {
+    const all = slot?.board?.posts ?? [];
     const n = all.length;
-    const at = this.cursor ?? n;
+    const at = slot?.cursor ?? n;
     const first = all[0], upto = all[Math.max(0, at - 1)];
-    const end = this.cursor == null && !closedRun(all) ? Date.now() : ms(upto?.at);
+    const end = slot?.cursor == null && !closedRun(all) ? Date.now() : ms(upto?.at);
     const canPrev = n > 0 && at > 0;
     const canPlay = n > 0;
     const canNext = n > 0 && at < n;
@@ -1066,7 +1453,7 @@ export default class TeamPanel extends View {
       .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick))
       .when(!enabled, (el) => el.opacity(0.35))
       .child(svg(`mods/team-panel/${iconName}.svg`).size(15).flex_none());
-    const s = this.slider;
+    const s = slot?.slider;
     const slider = s ? Slider.new(s).w_full().child(
       SliderTrack.new(s).flex().items_center().h(20).w_full().px(6).cursor_pointer().child(
         SliderIndicator.new(s).relative().w_full().h(4).rounded(2).bg(t.border)
@@ -1078,7 +1465,7 @@ export default class TeamPanel extends View {
       const color = p.done ? GREEN : VENDOR[members[p.from]?.agent] ?? GREY;
       // each post owns an equal slot (so ticks line up with the slider); the bar in it stays narrow
       return div().id(`tick-${i}`).flex_1().min_w(1).h_full().flex().items_end().justify_center()
-        .cursor_pointer().on_click((_, cx) => this.seek(i + 1, cx, true))
+        .cursor_pointer().on_click((_, cx) => this.seek(slot, i + 1, cx, true))
         .child(div().w_full().max_w(12).h(p.done ? 18 : p.from === LEAD ? 12 : 8).rounded(1).bg(color).opacity(i < at ? 1 : 0.25));
     })) : div().h(18);
     const chip = (id, label, on, onClick, tip) => div().id(id).px(9).h(26).rounded(7).flex().items_center().cursor_pointer()
@@ -1087,17 +1474,18 @@ export default class TeamPanel extends View {
       .text_size(12.5).text_color(on ? t.foreground : t.muted).on_click(onClick).child(label);
     return v_flex().px(18).pt(12).gap(6)
       .child(h_flex().gap(3).items_center()
-        .child(btn("first", "replay-first", "回到开头", (_, cx) => this.seek(0, cx), { enabled: canPrev }))
-        .child(btn("prev", "replay-prev", "上一条", (_, cx) => this.seek(at - 1, cx, true), { enabled: canPrev }))
-        .child(btn("play", this.playing ? "replay-pause" : "replay-play", this.playing ? "暂停回放" : "自动回放", (_, cx) => {
-          if (this.playing) this.playing = false;
-          else { if (this.cursor == null) this.cursor = 0; this.playing = true; }
-          this.slider?.set_value(this.cursor ?? n);
+        .child(btn("first", "replay-first", "回到开头", (_, cx) => this.seek(slot, 0, cx), { enabled: canPrev }))
+        .child(btn("prev", "replay-prev", "上一条", (_, cx) => this.seek(slot, at - 1, cx, true), { enabled: canPrev }))
+        .child(btn("play", slot?.playing ? "replay-pause" : "replay-play", slot?.playing ? "暂停回放" : "自动回放", (_, cx) => {
+          if (!slot) return;
+          if (slot.playing) slot.playing = false;
+          else { if (slot.cursor == null) slot.cursor = 0; slot.playing = true; slot.playWait = 0; }
+          slot.slider?.set_value(slot.cursor ?? n);
           cx.notify();
         }, { on: true, enabled: canPlay }))
-        .child(btn("next", "replay-next", "下一条", (_, cx) => this.seek(at + 1, cx, true), { enabled: canNext }))
+        .child(btn("next", "replay-next", "下一条", (_, cx) => this.seek(slot, at + 1, cx, true), { enabled: canNext }))
         .child(div().w(8))
-        .child(div().text_size(13).font_semibold().text_color(t.foreground).child(this.cursor == null ? `${n} 条消息` : `第 ${at} / ${n} 条`))
+        .child(div().text_size(13).font_semibold().text_color(t.foreground).child(slot?.cursor == null ? `${n} 条消息` : `第 ${at} / ${n} 条`))
         .child(div().flex_1())
         .child(div().text_size(12.5).text_color(t.muted).child(first ? `耗时 ${span(ms(first.at), end)}` : "")))
       .child(ticks)
@@ -1137,12 +1525,13 @@ export default class TeamPanel extends View {
       .children([...posts].reverse().map((p) => this.postCard(t, p, members, dark)));
   }
 
-  membersTab(t, b, posts, live, dark) {
+  membersTab(t, slot, posts, live, dark) {
+    const b = slot?.board;
     const members = b?.members ?? {};
     const prog = progress(members, posts);
     const card = (n) => {
       const m = members[n];
-      const st = this.liveState(m, live);
+      const st = this.liveState(m, live, slot?.machine);
       const pg = prog[n];
       const pct = pg?.given ? pg.settled / pg.given : 0;
       const pillBg = st === "blocked"
@@ -1152,12 +1541,12 @@ export default class TeamPanel extends View {
           : (dark ? "#262B35" : "#F2F3F5");
       return v_flex().id(`mem-${n}`).p(14).gap(8).rounded(10).bg(t.background).border_1().border_color(st === "blocked" ? AMBER : t.border)
         .when(!!m.terminal, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
-        .on_click(() => this.goTo(m.terminal))
+        .on_click(() => this.goTo(m.terminal, slot?.machine))
         .child(h_flex().gap(10).items_center()
           .child(this.icon(m.agent, 24))
           .child(v_flex().flex_1().min_w(0)
             .child(div().text_size(14).font_semibold().text_color(t.foreground).child(`${roleOf(members, n)}　${n}`))
-            .child(div().text_size(12).text_color(t.muted).child([VENDOR_NAME[m.agent] ?? m.agent, m.model, m.terminal].filter(Boolean).join(" · "))))
+            .child(div().text_size(12).text_color(t.muted).child([VENDOR_NAME[m.agent] ?? m.agent, m.model, qualifyTerminal(m.terminal, slot?.machine)].filter(Boolean).join(" · "))))
           .child(div().px(8).py(2).rounded(6).text_size(12)
             .bg(pillBg)
             .text_color(st === "blocked" ? AMBER : st === "working" ? BLUE : t.muted)
@@ -1171,7 +1560,8 @@ export default class TeamPanel extends View {
     return v_flex().id("members").flex_1().min_h(0).p(16).gap(10).overflow_y_scrollbar().children(order.map(card));
   }
 
-  overviewTab(t, b, posts, dark) {
+  overviewTab(t, slot, posts, dark) {
+    const b = slot?.board;
     const members = b?.members ?? {};
     const prog = progress(members, posts);
     const names = ordered(members);
@@ -1185,7 +1575,7 @@ export default class TeamPanel extends View {
       .child(h_flex().gap(8)
         .child(stat("消息", String(posts.length)))
         .child(stat("任务", `${settled}/${total}`))
-        .child(stat("耗时", first ? span(ms(first.at), this.cursor == null && !closedRun(posts) ? Date.now() : ms(last.at)) : "—")))
+        .child(stat("耗时", first ? span(ms(first.at), slot?.cursor == null && !closedRun(posts) ? Date.now() : ms(last.at)) : "—")))
       .child(v_flex().p(14).gap(10).rounded(10).bg(t.background).border_1().border_color(t.border).children(names.map((n) => {
         const pg = prog[n], pct = pg.given ? pg.settled / pg.given : 0;
         return h_flex().gap(10).items_center()
@@ -1198,26 +1588,27 @@ export default class TeamPanel extends View {
       .when(!!last, (el) => el.child(div().text_size(12.5).text_color(t.muted).child("最新")).child(this.postCard(t, last, members, dark)));
   }
 
-  render() {
+  render(cx) {
+    const slot = this.syncActiveSpace(cx);
     const t = theme();
     const dark = isDarkHex(t.surface ?? t.background) || window.appearance() === "dark";
-    const b = this.board;
+    const b = slot?.board ?? null;
     const members = b?.members ?? {};
     const live = new Map(terminals().map((x) => [x.address, x]));
-    for (const m of Object.values(members)) this.liveState(m, live);
+    for (const m of Object.values(members)) this.liveState(m, live, slot?.machine);
     const all = b?.posts ?? [];
-    const posts = this.cursor == null ? all : all.slice(0, this.cursor);
-    const banner = this.waiting(t, members, live, dark);
+    const posts = slot?.cursor == null ? all : all.slice(0, slot.cursor);
+    const banner = this.waiting(t, slot, members, live, dark);
     this.banner = !!banner;
     let body;
-    if (this.error) body = div().p(20).text_size(13).text_color(AMBER).child(`读取团队消息失败：${this.error}`);
+    if (slot?.error) body = div().p(20).text_size(13).text_color(AMBER).child(`读取团队消息失败：${slot.error}`);
     else if (this.tab === "messages") body = this.messagesTab(t, b, posts, dark);
-    else if (this.tab === "members") body = this.membersTab(t, b, posts, live, dark);
-    else if (this.tab === "overview") body = this.overviewTab(t, b, posts, dark);
-    else body = this.graph(t, b, posts, live, dark);
+    else if (this.tab === "members") body = this.membersTab(t, slot, posts, live, dark);
+    else if (this.tab === "overview") body = this.overviewTab(t, slot, posts, dark);
+    else body = this.graph(t, slot, posts, live, dark);
     return v_flex().id("team-root").size_full().bg(t.surface ?? t.background)
       .on_size_change((size, cx) => { if (Math.abs(size.width - this.width) > 1) { this.width = size.width; cx.notify(); } })
-      .child(this.header(t, b))
+      .child(this.header(t, slot))
       .child(this.tabs(t, all.length, Object.keys(members).length))
       .when(!!banner, (el) => el.child(banner))
       .child(body);

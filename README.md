@@ -1,6 +1,6 @@
 # herdr-team
 
-基于 herdr-core（`hc`）共享消息频道的多工具软件开发团队模板。当前支持 **Antigravity（`agy`）**、**Pi**（第三方聚合免费开源大模型）和 **Codex**（按需兜底），适用于网站、移动应用、后端服务、桌面软件、自动化和基础设施任务。角色按工作职责组织，不绑定固定技术栈。
+基于 herdr-core（`hc`）按 Herdr Space 隔离的共享工作空间多工具软件开发团队模板。当前支持 **Antigravity（`agy`）**、**Pi**（第三方聚合免费开源大模型）和 **Codex**（按需兜底），适用于网站、移动应用、后端服务、桌面软件、自动化和基础设施任务。角色按工作职责组织，不绑定固定技术栈。
 
 > **资源策略**：以 **Antigravity（`agy` Ultra，仅限 Gemini 系列）** 担任独立 PM、高风险核心开发、架构与实机验收，以 **Pi（免费开源聚合模型，短名自动适配本机供应商）** 承担主力编码、设计、文档与常规审查，**Codex（`gpt-6.2-sol`，按量付费）** 仅作为按需兜底。
 
@@ -76,31 +76,32 @@ ln -sfn "$(pwd)/team/team" ~/.local/bin/team
 
 | 团队能力 | 本仓库实现方式 |
 |---|---|
-| 共享消息频道 | herdr-core 共享文档（`herdr-team`，经 `hc connect` 调 `doc.get` / `doc.set`，可用 `TEAM_CHANNEL` 覆盖）。每次写入带读到的版本号，并发冲突时重读重试，互不覆盖 |
+| 共享工作空间 | 按 Herdr Space 自动隔离（解析优先级：`-w/--workspace` > `TEAM_WORKSPACE` > `herdr.space` > 旧 `TEAM_CHANNEL` 兼容 > 目录哈希回退）。写路径使用 herdr-core 共享文档乐观锁（经 `hc connect` 调 `doc.get` / `doc.set`，文档名按工作空间确定性映射为 `<=32` 字符合法名）；每次写入成功后原子落盘镜像 `~/.config/herdr-team/workspaces/<id>.json`（可用 `TEAM_STATE_DIR` 覆盖） |
 | `@名字` 唤醒 | `team post` 通过 `hc send` 将消息发送到被点名成员的终端 |
-| 等待新写入 | `team wait` 订阅 `hc events --doc herdr-team`（`--version V` 供团队面板在任意写入时重绘） |
-| 状态感知 | 各 CLI 上报的状态（OSC 7501），由 `team status` 与 Herdr 侧栏展示 |
-| 加减成员 | `team add`（`hc run --bg`）/ `team kill`，支持可选 `--model` 与 `--thinking` |
-| 团队面板 | Herdr Mod `team/herdr-mod/team-panel`，不装 Mod 时也可用 `team watch` |
+| 实时面板监听（CQRS） | `team-panel` 按 Space 维护独立槽位，本地 Space 直接用 Herdr 原生 `watchFolder` + `readTextFile` 监听镜像文件（零常驻 Python 子进程）；远端 Space 在激活态按 2 秒轻量轮询远端镜像。`team wait` 仍保留供命令行脚本订阅 `hc events` |
+| 状态感知 | 各 CLI 上报的状态（OSC 7501），由 `team status`、`team workspaces` 与 Herdr 侧栏展示 |
+| 加减成员 | `team add`（`hc run --bg`，终端名按工作空间加哈希后缀避免全局重名）/ `team kill`，支持可选 `--model` 与 `--thinking` |
+| 团队面板 | Herdr Mod `team/herdr-mod/team-panel`（顶部按当前 Space 显示工作空间名与任务标题），不装 Mod 时也可用 `team watch` |
 
 ## 常用命令
 
 ```sh
 # 推荐：从任意现有会话一键拉起独立 PM 会话并启动团队（默认 agy + gemini-4-neon-high）
-team start --title "实现账户资料编辑" [--agent agy|pi|codex] [--model <模型名>] [--thinking <级别>] [--cwd <目录>] [--force] "<任务需求>"
+team start --title "实现账户资料编辑" [-w <工作空间>] [--agent agy|pi|codex] [--model <模型名>] [--thinking <级别>] [--cwd <目录>] [--force] "<任务需求>"
 
 # 将当前会话自身登记为 PM（仅在专门为任务新开的会话中使用）
-team init --title "实现账户资料编辑" --agent agy [--model <模型名>]
+team init --title "实现账户资料编辑" [-w <工作空间>] --agent agy [--model <模型名>]
 
-team add <名字> --agent agy|pi|codex --role <角色> [--model <模型名>] [--thinking <级别>] "<任务说明>"
+team add <名字> [-w <工作空间>] --agent agy|pi|codex --role <角色> [--model <模型名>] [--thinking <级别>] "<任务说明>"
 team models [--agent agy|pi|codex] [--json]   # 查看本机可用模型与 Pi 短名解析结果
-team post "@pm [done] 已完成：改动文件 ...，测试命令与结果 ..."
-team read [--since N] [--last N] [--json]
-team wait [--since N] [--for NAME] [--timeout S] [--any]
-team status [--json]
-team watch         # 不装 Mod 时，可在终端里实时看团队消息
-team kill <名字>
-team reset         # 清空消息频道（不动终端）
+team post [-w <工作空间>] "@pm [done] 已完成：改动文件 ...，测试命令与结果 ..."
+team read [-w <工作空间>] [--since N] [--last N] [--json]
+team wait [-w <工作空间>] [--since N] [--for NAME] [--timeout S] [--any]
+team status [-w <工作空间>] [--json]
+team workspaces [--json]                     # 查看所有活跃的团队工作空间
+team watch [-w <工作空间>]                   # 不装 Mod 时，可在终端里实时看团队消息
+team kill [-w <工作空间>] <名字>
+team reset [-w <工作空间>]                   # 清空当前工作空间消息与镜像（不动终端）
 ```
 
 核心协议（详见 [`team/RULES.md`](team/RULES.md)）：
@@ -109,6 +110,8 @@ team reset         # 清空消息频道（不动终端）
 - 完成工作必须发 `@pm [done]`（面板依赖 `[done]` 结算任务进度）；阻塞发 `@pm [blocked]`。
 - 发完消息即结束本轮，禁止 `sleep` / 死循环 / 自行 `team wait` 轮询。
 - 只有 PM 能调用 `team add` / `team kill`；结束时由 PM 发 `team post "@all [done] ..."` 通知全员停止。
+- **多 Space 并行**：每个 Herdr Space 自动拥有独立工作空间与本地镜像，切走 Space 后后台团队继续运行；在同一仓库开多个 Space 并行开发时，建议配合 `git worktree` 隔离工作树。
+- **向后兼容**：显式设置 `TEAM_CHANNEL=<旧名>` 时仍可读写历史旧频道文档。
 
 `EXAMPLE.md` 提供了一个与技术栈无关的 EARS 风格示例任务。
 
@@ -194,7 +197,7 @@ PM 点名某位成员的消息算该成员的一件任务；该成员后续带 `
 
 | 路径 | 内容 |
 |---|---|
-| `team/team` | 团队频道和成员 CLI 管理脚本 |
+| `team/team` | 团队工作空间和成员 CLI 管理脚本 |
 | `team/RULES.md` | 协作约定与 `[done]`/`[blocked]` 协议 |
 | `team/MODELS.md` | 已核对的模型清单与 PM 分工建议 |
 | `team/roles/` | 全栈开发角色说明 |

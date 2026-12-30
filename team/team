@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""team: a shared channel for a team of agents from different vendors, built on herdr-core (hc).
+"""team: a shared workspace for a team of agents from different vendors, built on herdr-core (hc).
 
-The channel is one hc shared document (doc.get / doc.set through `hc connect`).
-Every write carries the version it read, so two members posting at once never
-overwrite each other: the late one rereads and retries. Posting a message wakes
-the members it names with `hc send`.
+Each workspace maps to one hc shared document (doc.get / doc.set through `hc connect`)
+and mirrors its latest snapshot atomically to ~/.config/herdr-team/workspaces/<id>.json
+so the Herdr team panel can watch files natively without holding a blocking subprocess.
+Every write carries the version it read, so two members posting at once never overwrite
+each other: the late one rereads and retries. Posting a message wakes the members it
+names with `hc send`.
 The lead is the PM (`pm`): it plans, hands out work and signs it off.
 
-  team start --title "..." [--agent A] [--model M] [--thinking L] [--cwd DIR] [--force] "brief"
-  team init --title "..." [--agent A] [--model M]               the PM registers itself on the channel
-  team add NAME --agent codex|agy|pi --role ROLE [--model M] [--thinking L] "brief"
+  team start --title "..." [-w WS] [--agent A] [--model M] [--thinking L] [--cwd DIR] [--force] "brief"
+  team init --title "..." [-w WS] [--agent A] [--model M]         the PM registers itself in the workspace
+  team add NAME [-w WS] --agent codex|agy|pi --role ROLE [--model M] [--thinking L] "brief"
   team models [--agent pi|agy|codex] [--json]                     list models on this machine
-  team post "@engineer the profile edit API and page are yours"
-  team read [--since N] [--json]
-  team wait [--since N] [--for NAME] [--timeout S]   (--version V: until the channel changes at all)
-  team status [--json]
-  team kill NAME
+  team post [-w WS] "@engineer the profile edit API and page are yours"
+  team read [-w WS] [--since N] [--json]
+  team wait [-w WS] [--since N] [--for NAME] [--timeout S]   (--version V: until the workspace changes at all)
+  team status [-w WS] [--json]
+  team workspaces [--json]                                        list active team workspaces
+  team kill [-w WS] NAME
   team mod install [--link] [--herdr-home DIR] [--no-bundle-team] [--switch] [--no-check]
   team mod pack OUT_DIR [--no-bundle-team] [--check]
   team mod check [--herdr-home DIR]
@@ -25,6 +28,7 @@ reaches the core (inside a Herdr or hc terminal, or with HC_SESSION set).
 """
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -42,8 +46,10 @@ HERDR_MOD_NAMES = ("team-panel", "team-tabs", "team-pane")
 HERDR_LAYOUT_NAME = "team"
 TEAM_RUNTIME_ITEMS = ("team", "RULES.md", "MODELS.md", "roles")
 MOD_IGNORE_NAMES = {".DS_Store", "gpui-kit.d.ts", "jsconfig.json", "__pycache__"}
-CHANNEL = os.environ.get("TEAM_CHANNEL", "herdr-team")
-LEAD = "pm"  # the member who started the channel: plans, hands out work, closes the run
+DOC_PREFIX = "ht-"
+DEFAULT_STATE_DIR = Path.home() / ".config" / "herdr-team" / "workspaces"
+SAFE_WS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+LEAD = "pm"  # the member who started the workspace: plans, hands out work, closes the run
 RESERVED = {"all", LEAD}
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 MENTION_RE = re.compile(r"@([a-z][a-z0-9_-]{0,31})")
@@ -90,28 +96,196 @@ class Core:
             self.p.kill()
 
 
-def empty_board():
-    return {"title": "", "members": {}, "posts": []}
+def workspace_doc_name(ws_id):
+    """Map an arbitrary workspace ID deterministically to a valid <=32-char herdr-core doc name."""
+    slug = re.sub(r"[^a-z0-9._-]+", "-", ws_id.lower()).strip("-._")
+    digest = hashlib.sha1(ws_id.encode("utf-8")).hexdigest()[:12]
+    if slug:
+        return f"{DOC_PREFIX}{slug[:16]}-{digest}"
+    return f"{DOC_PREFIX}ws-{digest}"
 
 
-def load(core):
-    r = core.call("doc.get", {"name": CHANNEL})
-    return (r["value"] or empty_board()), r["version"]
+def safe_workspace_id(ws_id):
+    """Sanitize a workspace ID for use as a local mirror filename stem."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", ws_id)
 
 
-def update(core, change):
+def state_dir():
+    raw = os.environ.get("TEAM_STATE_DIR", "").strip()
+    return Path(raw).expanduser() if raw else DEFAULT_STATE_DIR
+
+
+def workspace_mirror_path(ws_id):
+    return state_dir() / f"{safe_workspace_id(ws_id)}.json"
+
+
+def write_mirror(ws_id, board, version):
+    """Atomically write a read-only JSON snapshot of the workspace for team-panel."""
+    path = workspace_mirror_path(ws_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "workspace": ws_id,
+        "version": version,
+        "title": board.get("title", ""),
+        "cwd": board.get("cwd", ""),
+        "members": board.get("members", {}),
+        "posts": board.get("posts", []),
+    }
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def current_herdr_space():
+    """Return the caller terminal's herdr.space label, if running inside a Herdr Space."""
+    mine = os.environ.get("HC_TERMINAL_ID")
+    if not mine:
+        return None
+    code, info = hc("get", mine, "--json")
+    if code != 0 or not isinstance(info, dict):
+        return None
+    return (info.get("labels") or {}).get("herdr.space") or None
+
+
+def directory_workspace_id(cwd=None):
+    """Fallback workspace ID derived from the enclosing git root (or realpath)."""
+    resolved = Path(cwd or os.getcwd()).resolve()
+    root = resolved
+    for parent in (resolved, *resolved.parents):
+        if (parent / ".git").exists():
+            root = parent
+            break
+    dirname = SAFE_WS_RE.sub("-", root.name).strip("-._") or "root"
+    digest = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:8]
+    return f"dir-{dirname[:32]}-{digest}"
+
+
+def resolve_workspace(explicit=None, cwd=None):
+    """Resolve (workspace_id, doc_name) following the 5-level priority order."""
+    if explicit and explicit.strip():
+        ws_id = explicit.strip()
+        return ws_id, workspace_doc_name(ws_id)
+    env_ws = os.environ.get("TEAM_WORKSPACE", "").strip()
+    if env_ws:
+        return env_ws, workspace_doc_name(env_ws)
+    sp = current_herdr_space()
+    if sp:
+        return sp, workspace_doc_name(sp)
+    legacy = os.environ.get("TEAM_CHANNEL", "").strip()
+    if legacy:
+        return legacy, legacy
+    ws_id = directory_workspace_id(cwd)
+    return ws_id, workspace_doc_name(ws_id)
+
+
+def is_legacy_workspace(ws_id, doc_name):
+    return doc_name != workspace_doc_name(ws_id)
+
+
+def with_workspace_env(argv, ws_id, is_legacy=False):
+    """Inject workspace env vars via `env`, keeping all `-u` flags before `KEY=VAL` (macOS BSD env)."""
+    unsets = []
+    assigns = []
+    idx = 0
+    if argv and argv[0] == "env":
+        idx = 1
+        while idx < len(argv):
+            tok = argv[idx]
+            if tok == "-u" and idx + 1 < len(argv):
+                unsets.extend(["-u", argv[idx + 1]])
+                idx += 2
+            elif tok.startswith("-u") and len(tok) > 2:
+                unsets.extend(["-u", tok[2:]])
+                idx += 1
+            elif "=" in tok and not tok.startswith("-"):
+                assigns.append(tok)
+                idx += 1
+            else:
+                break
+    rest = list(argv[idx:])
+    target_key = "TEAM_CHANNEL" if is_legacy else "TEAM_WORKSPACE"
+    drop_keys = {target_key}
+    if is_legacy:
+        drop_keys.add("TEAM_WORKSPACE")
+        filtered_unsets = []
+        i = 0
+        while i < len(unsets):
+            if unsets[i] == "-u" and i + 1 < len(unsets):
+                if unsets[i + 1] != "TEAM_WORKSPACE":
+                    filtered_unsets.extend(["-u", unsets[i + 1]])
+                i += 2
+            else:
+                filtered_unsets.append(unsets[i])
+                i += 1
+        unsets = ["-u", "TEAM_WORKSPACE", *filtered_unsets]
+    filtered_assigns = [a for a in assigns if a.split("=", 1)[0] not in drop_keys]
+    return ["env", *unsets, f"{target_key}={ws_id}", *filtered_assigns, *rest]
+
+
+def hc_terminal_name(ws_id, member):
+    ws_tag = hashlib.sha1(ws_id.encode("utf-8")).hexdigest()[:6]
+    clean = re.sub(r"[^a-z0-9_-]+", "-", member.lower()).strip("-_") or "m"
+    return f"{clean[:25]}-{ws_tag}"
+
+
+def _is_name_taken(out):
+    if not isinstance(out, dict):
+        return False
+    err = out.get("error")
+    if isinstance(err, dict):
+        if (err.get("data") or {}).get("kind") == "name_taken":
+            return True
+        if "name_taken" in str(err.get("message", "")):
+            return True
+    return "name_taken" in str(out.get("text", ""))
+
+
+def hc_run_terminal(ws_id, member, cwd, labels, argv):
+    """Run a background terminal with a workspace-scoped name, retrying if name_taken."""
+    ws_tag = hashlib.sha1(ws_id.encode("utf-8")).hexdigest()[:6]
+    clean = re.sub(r"[^a-z0-9_-]+", "-", member.lower()).strip("-_") or "m"
+    suffix = f"{int(time.time() * 100) % 10000:04d}"
+    candidates = [hc_terminal_name(ws_id, member), f"{clean[:20]}-{ws_tag}-{suffix}", None]
+    last_out = {}
+    for name in candidates:
+        name_args = ["--name", name] if name else []
+        code, out = hc("run", "--bg", "--json", "--outlive-parent", *name_args, "--cwd", cwd, *labels, "--", *argv)
+        if code == 0 and isinstance(out, dict) and "address" in out:
+            return out
+        last_out = out
+        if not _is_name_taken(out):
+            break
+    sys.exit(f"team: hc run failed: {last_out}")
+
+
+def empty_board(ws_id="", cwd=""):
+    return {"workspace": ws_id, "title": "", "cwd": cwd, "members": {}, "posts": []}
+
+
+def load(core, doc, ws_id=""):
+    r = core.call("doc.get", {"name": doc})
+    board = r["value"] or empty_board(ws_id=ws_id)
+    if ws_id and not board.get("workspace"):
+        board["workspace"] = ws_id
+    return board, r["version"]
+
+
+def update(core, doc, ws_id, change):
     """Read, change, write with the version read; on a conflict read again."""
     for _ in range(20):
-        board, version = load(core)
+        board, version = load(core, doc, ws_id=ws_id)
         result = change(board)
+        if ws_id and not board.get("workspace"):
+            board["workspace"] = ws_id
         try:
-            core.call("doc.set", {"name": CHANNEL, "version": version, "value": board})
+            res = core.call("doc.set", {"name": doc, "version": version, "value": board})
+            write_mirror(ws_id, board, res["version"])
             return board, result
         except RpcError as e:
             if e.kind != "conflict":
                 raise
             time.sleep(0.05)
-    sys.exit("team: the channel kept changing under us; try again")
+    sys.exit("team: the workspace kept changing under us; try again")
 
 
 def now():
@@ -163,7 +337,7 @@ def deliver(board, post):
     def one(name):
         m = board["members"][name]
         if not m.get("terminal"):
-            results[name] = "no-terminal"  # e.g. a PM started from a plain shell: it reads the channel
+            results[name] = "no-terminal"  # e.g. a PM started from a plain shell: it reads the workspace
             return
         closing = post["done"] and post["from"] == LEAD  # the PM's [done] closes the run
         hint = "项目已结束：不用回复，停下来就好" if closing else f"回复用 {cmd} post \"@{post['from']} …\"，看全部用 {cmd} read"
@@ -183,7 +357,7 @@ def deliver(board, post):
     return results
 
 
-def do_post(core, text, sender=None, wake=True):
+def do_post(core, doc, ws_id, text, sender=None, wake=True):
     def change(board):
         who = me(board, sender)
         seq = (board["posts"][-1]["seq"] + 1) if board["posts"] else 1
@@ -192,7 +366,7 @@ def do_post(core, text, sender=None, wake=True):
         board["posts"].append(post)
         return post
 
-    board, post = update(core, change)
+    board, post = update(core, doc, ws_id, change)
     if wake and post["to"]:
         res = deliver(board, post)
 
@@ -200,7 +374,7 @@ def do_post(core, text, sender=None, wake=True):
             for p in b["posts"]:
                 if p["seq"] == post["seq"]:
                     p["delivery"] = res
-        update(core, mark)
+        update(core, doc, ws_id, mark)
         post["delivery"] = res
     return post
 
@@ -512,16 +686,17 @@ AGENTS = {
 
 def cmd_start(a):
     """Launch a dedicated interactive PM session for a task from any existing session."""
+    cwd = str(Path(a.cwd or os.getcwd()).resolve())
+    ws_id, doc = resolve_workspace(a.workspace, cwd=cwd)
     core = Core()
-    board, _ = load(core)
+    board, _ = load(core, doc, ws_id=ws_id)
     if board["members"].get(LEAD) and not a.force:
-        sys.exit("team: this channel already has a PM (use --force to start over)")
+        sys.exit(f"team: workspace {ws_id!r} already has a PM (use --force to start over)")
     model = a.model or DEFAULT_PM_MODEL.get(a.agent)
     if a.agent == "pi" and model:
         model = resolve_pi_model(model)
     elif a.agent == "agy" and model and a.thinking:
         model, _ = resolve_agy_model_and_effort(model, a.thinking)
-    cwd = str(Path(a.cwd or os.getcwd()).resolve())
     role_file = HERE / "roles" / f"{LEAD}.md"
     rules = HERE / "RULES.md"
     models = HERE / "MODELS.md"
@@ -529,71 +704,80 @@ def cmd_start(a):
     prompt = (
         f"你是这个项目团队的 PM（项目负责人），当前目标项目目录是 {cwd}。"
         f"先读 {rules}、{models} 和 {role_file}。"
-        f"团队频道 {CHANNEL} 已由 {cmd} start 初始化完成（标题：{a.title}），你已登记为 {LEAD}，**不要再运行 {cmd} init**。"
+        f"团队工作空间 {ws_id} 已由 {cmd} start 初始化完成（标题：{a.title}），你已登记为 {LEAD}，**不要再运行 {cmd} init**。"
         f"严守 PM 纪律：你不写业务代码、不画图、不替成员跑测试；先侦察当前项目结构、技术栈与测试命令，"
         f"划清文件边界与接口契约后，自主用 {cmd} add 派工（仅使用 {models} 所列模型）。"
         f"全部验收通过后，发 {cmd} post \"@all [done] <总结、验证命令与结果、未完成项>\" 结束任务。"
         f"用户任务需求：{a.brief}"
     )
     argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking, cwd)
-    labels = ["--label", f"team={CHANNEL}", "--label", f"team.role={LEAD}", "--label", f"team.agent={a.agent}"]
-    mine = os.environ.get("HC_TERMINAL_ID")
-    if mine:  # show the PM in the same Herdr space as the caller
-        code, info = hc("get", mine, "--json")
-        for k in ("herdr.space",):
-            v = (info.get("labels") or {}).get(k)
-            if v:
-                labels += ["--label", f"{k}={v}"]
-    code, out = hc("run", "--bg", "--json", "--outlive-parent", "--name", LEAD, "--cwd", cwd, *labels, "--", *argv)
-    if code != 0 or "address" not in out:
-        sys.exit(f"team: hc run failed: {out}")
+    argv = with_workspace_env(argv, ws_id, is_legacy=is_legacy_workspace(ws_id, doc))
+    labels = [
+        "--label", f"team={doc}",
+        "--label", f"team.workspace={ws_id}",
+        "--label", f"team.member={LEAD}",
+        "--label", f"team.role={LEAD}",
+        "--label", f"team.agent={a.agent}",
+    ]
+    cur_space = current_herdr_space()
+    if cur_space and (not a.workspace or a.workspace == cur_space):
+        labels += ["--label", f"herdr.space={cur_space}"]
+    out = hc_run_terminal(ws_id, LEAD, cwd, labels, argv)
 
     def change(b):
         if a.force:
             b.clear()
-            b.update(empty_board())
+            b.update(empty_board(ws_id=ws_id, cwd=cwd))
+        b["workspace"] = ws_id
+        b["cwd"] = cwd
         b["title"] = a.title
         entry = {"agent": a.agent, "role": LEAD, "model": model, "terminal": out["address"],
                  "cwd": cwd, "state": "live", "since": now()}
         if a.thinking:
             entry["thinking"] = a.thinking
         b["members"][LEAD] = entry
-    update(core, change)
-    post = do_post(core, f"@{LEAD} {a.brief}", sender="boss", wake=False)
+    update(core, doc, ws_id, change)
+    post = do_post(core, doc, ws_id, f"@{LEAD} {a.brief}", sender="boss", wake=False)
 
     def mark(b):
         for p in b["posts"]:
             if p["seq"] == post["seq"]:
                 p["delivery"] = {LEAD: "argv"}
-    update(core, mark)
+    update(core, doc, ws_id, mark)
     meta = " ".join(x for x in (a.agent, model, f"thinking={a.thinking}" if a.thinking else None) if x)
-    print(f"channel {CHANNEL}: {a.title} ({LEAD} = {out['address']}, {meta}); brief is #{post['seq']}")
+    print(f"workspace {ws_id}: {a.title} ({LEAD} = {out['address']}, {meta}); brief is #{post['seq']}")
 
 
 def cmd_init(a):
+    cwd = str(Path.cwd().resolve())
+    ws_id, doc = resolve_workspace(a.workspace, cwd=cwd)
     core = Core()
 
     def change(board):
         if board["members"].get(LEAD) and not a.force:
-            sys.exit("team: this channel already has a PM (use --force to start over)")
+            sys.exit(f"team: workspace {ws_id!r} already has a PM (use --force to start over)")
         if a.force:
             board.clear()
-            board.update(empty_board())
+            board.update(empty_board(ws_id=ws_id, cwd=cwd))
+        board["workspace"] = ws_id
+        board["cwd"] = cwd
         board["title"] = a.title
         board["members"][LEAD] = {"agent": a.agent, "role": LEAD, "model": a.model,
-                                       "terminal": os.environ.get("HC_TERMINAL_ID"), "state": "live", "since": now()}
-    update(core, change)
-    print(f"channel {CHANNEL}: {a.title} ({LEAD} = {os.environ.get('HC_TERMINAL_ID') or 'this shell'})")
+                                  "terminal": os.environ.get("HC_TERMINAL_ID"), "cwd": cwd,
+                                  "state": "live", "since": now()}
+    update(core, doc, ws_id, change)
+    print(f"workspace {ws_id}: {a.title} ({LEAD} = {os.environ.get('HC_TERMINAL_ID') or 'this shell'})")
 
 
 def cmd_add(a):
     if not NAME_RE.match(a.name) or a.name in RESERVED:
         sys.exit(f"team: bad member name {a.name!r} (a-z 0-9 - _, not all or {LEAD})")
-    core = Core()
-    board, _ = load(core)
-    if a.name in board["members"] and board["members"][a.name].get("state") != "killed":
-        sys.exit(f"team: {a.name} is already on the channel")
     cwd = str(Path(a.cwd or os.getcwd()).resolve())
+    ws_id, doc = resolve_workspace(a.workspace, cwd=cwd)
+    core = Core()
+    board, _ = load(core, doc, ws_id=ws_id)
+    if a.name in board["members"] and board["members"][a.name].get("state") != "killed":
+        sys.exit(f"team: {a.name} is already in workspace {ws_id!r}")
     model = resolve_pi_model(a.model) if a.agent == "pi" and a.model else a.model
     if a.agent == "agy" and model and a.thinking:
         model, _ = resolve_agy_model_and_effort(model, a.thinking)
@@ -607,66 +791,75 @@ def cmd_add(a):
               f"团队命令用 {cmd}（完成用 @pm [done]，卡住用 @pm [blocked]）。"
               f"你的任务：{a.brief}")
     argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking, cwd)
-    labels = ["--label", f"team={CHANNEL}", "--label", f"team.role={a.role}", "--label", f"team.agent={a.agent}"]
-    mine = os.environ.get("HC_TERMINAL_ID")
-    if mine:  # show the member beside the PM in the Herdr window
-        code, info = hc("get", mine, "--json")
-        for k in ("herdr.space",):
-            v = (info.get("labels") or {}).get(k)
-            if v:
-                labels += ["--label", f"{k}={v}"]
-    code, out = hc("run", "--bg", "--json", "--outlive-parent", "--name", a.name, "--cwd", cwd, *labels, "--", *argv)
-    if code != 0 or "address" not in out:
-        sys.exit(f"team: hc run failed: {out}")
+    argv = with_workspace_env(argv, ws_id, is_legacy=is_legacy_workspace(ws_id, doc))
+    labels = [
+        "--label", f"team={doc}",
+        "--label", f"team.workspace={ws_id}",
+        "--label", f"team.member={a.name}",
+        "--label", f"team.role={a.role}",
+        "--label", f"team.agent={a.agent}",
+    ]
+    cur_space = current_herdr_space()
+    if cur_space and (not a.workspace or a.workspace == cur_space):
+        labels += ["--label", f"herdr.space={cur_space}"]
+    out = hc_run_terminal(ws_id, a.name, cwd, labels, argv)
 
     def change(b):
+        b["workspace"] = ws_id
+        b.setdefault("cwd", cwd)
         entry = {"agent": a.agent, "role": a.role, "model": model, "terminal": out["address"],
                  "cwd": cwd, "state": "live", "since": now()}
         if a.thinking:
             entry["thinking"] = a.thinking
         b["members"][a.name] = entry
-    update(core, change)
-    post = do_post(core, f"@{a.name} {a.brief}", sender=me(board), wake=False)
+    update(core, doc, ws_id, change)
+    post = do_post(core, doc, ws_id, f"@{a.name} {a.brief}", sender=me(board), wake=False)
 
     def mark(b):
         for p in b["posts"]:
             if p["seq"] == post["seq"]:
                 p["delivery"] = {a.name: "argv"}
-    update(core, mark)
+    update(core, doc, ws_id, mark)
     meta = " ".join(x for x in (a.agent, model, f"thinking={a.thinking}" if a.thinking else None) if x)
     print(f"{a.name} = {out['address']} ({meta}, {a.role}); brief is #{post['seq']}")
 
 
 def cmd_post(a):
+    ws_id, doc = resolve_workspace(a.workspace)
     core = Core()
-    p = do_post(core, a.text, sender=a.as_)
+    p = do_post(core, doc, ws_id, a.text, sender=a.as_)
     print(fmt(p))
 
 
 def cmd_read(a):
+    ws_id, doc = resolve_workspace(a.workspace)
     core = Core()
-    board, version = load(core)
+    board, version = load(core, doc, ws_id=ws_id)
+    if version > 0 and not workspace_mirror_path(ws_id).exists():
+        write_mirror(ws_id, board, version)
     posts = [p for p in board["posts"] if p["seq"] > a.since]
     if a.last:
         posts = posts[-a.last:]
     if a.json:
-        print(json.dumps({"version": version, "title": board["title"], "members": board["members"],
+        print(json.dumps({"workspace": ws_id, "version": version, "title": board["title"],
+                          "cwd": board.get("cwd", ""), "members": board["members"],
                           "posts": posts}, ensure_ascii=False))
         return
-    print(f"== {board['title'] or CHANNEL} ==")
+    print(f"== {board['title'] or ws_id} ==")
     for p in posts:
         print(fmt(p))
 
 
 def cmd_wait(a):
     """Sleep until a post newer than --since appears (for --for NAME: one naming it).
-    --version V (the team panel): until the channel is no longer version V. A reset, a new member,
-    a kill and a delivery mark write the channel without adding a post."""
+    --version V: until the workspace is no longer version V. A reset, a new member,
+    a kill and a delivery mark write the workspace without adding a post."""
+    ws_id, doc = resolve_workspace(a.workspace)
     core = Core()
     deadline = time.time() + a.timeout
 
     def found():
-        board, version = load(core)
+        board, version = load(core, doc, ws_id=ws_id)
         if a.version is not None:
             return ([] if version == a.version else [version]), version
         hits = [p for p in board["posts"] if p["seq"] > a.since
@@ -677,7 +870,7 @@ def cmd_wait(a):
     alarm = None
     if not hits:
         # --any: also wake when a member needs a person (blocked) or its program ends.
-        args = ["hc", "events", "--doc", CHANNEL, "--json"] + (["--label", f"team={CHANNEL}"] if a.any else [])
+        args = ["hc", "events", "--doc", doc, "--json"] + (["--label", f"team={doc}"] if a.any else [])
         ev = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
         try:
             while not hits and not alarm and time.time() < deadline:
@@ -713,11 +906,13 @@ def cmd_wait(a):
 
 
 def cmd_reset(a):
-    """Delete the channel document (a fresh start before a run). Members' terminals are not touched."""
+    """Delete the workspace document and write an empty mirror snapshot. Members' terminals are not touched."""
+    ws_id, doc = resolve_workspace(a.workspace)
     core = Core()
-    _, version = load(core)
-    core.call("doc.set", {"name": CHANNEL, "version": version, "value": None})
-    print(f"channel {CHANNEL} cleared")
+    _, version = load(core, doc, ws_id=ws_id)
+    res = core.call("doc.set", {"name": doc, "version": version, "value": None})
+    write_mirror(ws_id, empty_board(ws_id=ws_id), res["version"])
+    print(f"workspace {ws_id} cleared")
 
 
 ESC = "\x1b["
@@ -749,16 +944,17 @@ def color(rgb, text, bold=False):
 
 
 def cmd_watch(a):
-    """The team channel, live, in this terminal: redraws whenever the channel or a member changes."""
+    """The team workspace, live, in this terminal: redraws whenever the workspace or a member changes."""
+    ws_id, doc = resolve_workspace(a.workspace)
     core = Core()
     sys.stdout.write(f"{ESC}?1049h{ESC}?25l")  # alternate screen, hide cursor
 
     def draw():
-        board, _ = load(core)
+        board, _ = load(core, doc, ws_id=ws_id)
         code, ls = hc("ls", "--json")
         live = {t["address"]: t for t in (ls.get("terminals") or [])} if isinstance(ls, dict) else {}
         cols, rows = os.get_terminal_size()
-        out = [color((150, 150, 150), "TEAM 面板  ", True) + color((235, 235, 235), board.get("title") or "（尚未启动）", True), ""]
+        out = [color((150, 150, 150), f"TEAM · {ws_id}  ", True) + color((235, 235, 235), board.get("title") or "（尚未启动）", True), ""]
         chips = []
         for name, m in board["members"].items():
             t = live.get(m.get("terminal")) if m.get("terminal") else None
@@ -796,7 +992,7 @@ def cmd_watch(a):
     try:
         while True:
             draw()
-            ev = subprocess.Popen(["hc", "events", "--doc", CHANNEL, "--label", f"team={CHANNEL}", "--json"],
+            ev = subprocess.Popen(["hc", "events", "--doc", doc, "--label", f"team={doc}", "--json"],
                                   stdout=subprocess.PIPE, text=True)
             try:
                 deadline = time.time() + 15
@@ -818,8 +1014,9 @@ def cmd_watch(a):
 
 
 def cmd_status(a):
+    ws_id, doc = resolve_workspace(a.workspace)
     core = Core()
-    board, _ = load(core)
+    board, _ = load(core, doc, ws_id=ws_id)
     rows = []
     for name, m in board["members"].items():
         state, turn = m.get("state"), None
@@ -838,16 +1035,85 @@ def cmd_status(a):
         rows.append({"name": name, "agent": m.get("agent"), "role": m.get("role"),
                      "terminal": m.get("terminal"), "state": state, "turn": turn})
     if a.json:
-        print(json.dumps({"title": board["title"], "members": rows}, ensure_ascii=False))
+        print(json.dumps({"workspace": ws_id, "title": board["title"], "cwd": board.get("cwd", ""),
+                          "members": rows}, ensure_ascii=False))
         return
-    print(f"== {board['title'] or CHANNEL} ==")
+    print(f"== {board['title'] or ws_id} ==")
     for r in rows:
         print(f"{r['name']:<10} {r['agent'] or '':<7} {r['role'] or '':<9} {r['terminal'] or '-':<6} {r['state']}")
 
 
-def cmd_kill(a):
+def cmd_workspaces(a):
+    """Aggregate active team workspaces from live terminals via `hc connect` terminal.list."""
     core = Core()
-    board, _ = load(core)
+    res = core.call("terminal.list", {})
+    terminals = (res.get("terminals") or []) if isinstance(res, dict) else []
+    groups = {}
+    for t in terminals:
+        labels = t.get("labels") or {}
+        ws_id = labels.get("team.workspace") or labels.get("team")
+        if not ws_id:
+            continue
+        doc = labels.get("team") or workspace_doc_name(ws_id)
+        entry = groups.setdefault(ws_id, {"workspace": ws_id, "doc": doc, "terminals": []})
+        st = t.get("status")
+        state = st.get("state") if isinstance(st, dict) and st.get("state") else t.get("state", "live")
+        entry["terminals"].append({
+            "address": t.get("address"),
+            "member": labels.get("team.member") or labels.get("team.role") or t.get("name"),
+            "role": labels.get("team.role"),
+            "agent": labels.get("team.agent"),
+            "state": state,
+            "cwd": t.get("cwd"),
+        })
+
+    rows = []
+    for ws_id in sorted(groups):
+        g = groups[ws_id]
+        doc = g["doc"]
+        board = {}
+        try:
+            dr = core.call("doc.get", {"name": doc})
+            board = dr.get("value") or {}
+        except RpcError:
+            pass
+        members = board.get("members") or {}
+        states = {}
+        pm_term = (members.get(LEAD) or {}).get("terminal")
+        for t in g["terminals"]:
+            st = t["state"] or "unknown"
+            states[st] = states.get(st, 0) + 1
+            if not pm_term and t.get("role") == LEAD:
+                pm_term = t.get("address")
+        cwd = board.get("cwd") or (g["terminals"][0].get("cwd") if g["terminals"] else "")
+        rows.append({
+            "workspace": ws_id,
+            "doc": doc,
+            "title": board.get("title", ""),
+            "cwd": cwd,
+            "pm": pm_term,
+            "member_count": len(members) if members else len(g["terminals"]),
+            "live_count": len(g["terminals"]),
+            "states": states,
+            "terminals": g["terminals"],
+        })
+
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+    if not rows:
+        print("(no active team workspaces)")
+        return
+    for r in rows:
+        summary = ", ".join(f"{k}:{v}" for k, v in sorted(r["states"].items())) or "-"
+        label = r["title"] or r["cwd"] or "-"
+        print(f"{r['workspace']:<36} pm={r['pm'] or '-':<8} members={r['live_count']}/{r['member_count']}  [{summary}]  {label}")
+
+
+def cmd_kill(a):
+    ws_id, doc = resolve_workspace(a.workspace)
+    core = Core()
+    board, _ = load(core, doc, ws_id=ws_id)
     m = board["members"].get(a.name)
     if not m:
         sys.exit(f"team: no member {a.name}")
@@ -857,7 +1123,7 @@ def cmd_kill(a):
 
     def change(b):
         b["members"][a.name]["state"] = "killed"
-    update(core, change)
+    update(core, doc, ws_id, change)
     print(f"{a.name} killed")
 
 
@@ -1021,9 +1287,13 @@ def cmd_mod_check(a):
 def main():
     ap = argparse.ArgumentParser(prog="team", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
+    def add_ws(p):
+        p.add_argument("-w", "--workspace", help="workspace ID (default: TEAM_WORKSPACE, current Herdr Space, or directory)")
+
     s = sub.add_parser("start")
     s.add_argument("brief")
     s.add_argument("--title", required=True)
+    add_ws(s)
     s.add_argument("--agent", choices=sorted(AGENTS), default=DEFAULT_PM_AGENT)
     s.add_argument("--model", help="model name for the PM (defaults to gemini-4-neon-high for agy)")
     s.add_argument("--thinking", help="optional reasoning/thinking level forwarded to the selected CLI")
@@ -1033,6 +1303,7 @@ def main():
     s.set_defaults(fn=cmd_start)
     s = sub.add_parser("init")
     s.add_argument("--title", required=True)
+    add_ws(s)
     s.add_argument("--agent", choices=sorted(AGENTS), default="pi")
     s.add_argument("--model", help="the PM's own model, shown on the panel")
     s.add_argument("--force", action="store_true")
@@ -1040,6 +1311,7 @@ def main():
     s = sub.add_parser("add")
     s.add_argument("name")
     s.add_argument("brief")
+    add_ws(s)
     s.add_argument("--agent", choices=sorted(AGENTS), required=True)
     s.add_argument("--role", required=True)
     s.add_argument("--model", help="the model name accepted by the selected CLI")
@@ -1053,30 +1325,40 @@ def main():
     s.set_defaults(fn=cmd_models)
     s = sub.add_parser("post")
     s.add_argument("text")
+    add_ws(s)
     s.add_argument("--as", dest="as_")
     s.set_defaults(fn=cmd_post)
     s = sub.add_parser("read")
+    add_ws(s)
     s.add_argument("--since", type=int, default=0)
     s.add_argument("--last", type=int)
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_read)
     s = sub.add_parser("wait")
+    add_ws(s)
     s.add_argument("--since", type=int, default=0)
     s.add_argument("--for", dest="for_")
-    s.add_argument("--version", type=int, help="wake on any write: return once the channel is not this version")
+    s.add_argument("--version", type=int, help="wake on any write: return once the workspace is not this version")
     s.add_argument("--timeout", type=float, default=600)
     s.add_argument("--any", action="store_true", help="also wake when a member is blocked or ends")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_wait)
     s = sub.add_parser("watch")
+    add_ws(s)
     s.set_defaults(fn=cmd_watch)
     s = sub.add_parser("reset")
+    add_ws(s)
     s.set_defaults(fn=cmd_reset)
     s = sub.add_parser("status")
+    add_ws(s)
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_status)
+    s = sub.add_parser("workspaces", help="list active team workspaces")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_workspaces)
     s = sub.add_parser("kill")
     s.add_argument("name")
+    add_ws(s)
     s.set_defaults(fn=cmd_kill)
     sm = sub.add_parser("mod", help="install, pack, or check the Herdr mod bundle")
     msub = sm.add_subparsers(dest="mod_cmd", required=True)
