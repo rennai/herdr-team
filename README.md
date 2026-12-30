@@ -81,7 +81,7 @@ ln -sfn "$(pwd)/team/team" ~/.local/bin/team
 | 实时面板监听（CQRS） | `team-panel` 按 Space 维护独立槽位，本地 Space 直接用 Herdr 原生 `watchFolder` + `readTextFile` 监听镜像文件（零常驻 Python 子进程）；远端 Space 在激活态按 2 秒轻量轮询远端镜像。`team wait` 仍保留供命令行脚本订阅 `hc events` |
 | 状态感知 | 各 CLI 上报的状态（OSC 7501），由 `team status`、`team workspaces` 与 Herdr 侧栏展示 |
 | 加减成员 | `team add`（`hc run --bg`，终端名按工作空间加哈希后缀避免全局重名）/ `team kill`，支持可选 `--model` 与 `--thinking` |
-| 团队面板 | Herdr Mod `team/herdr-mod/team-panel`（顶部按当前 Space 显示工作空间名与任务标题），不装 Mod 时也可用 `team watch` |
+| 团队面板 | Herdr Mod `team/herdr-mod/team-panel`（顶部按当前 Space 显示工作空间名与任务标题；多个同名 Space 时自动展示 `#<序号> · <短ID>`，分支不同时展示 `<分支名> · <短ID>`，点击可复制完整工作空间 ID 供 `team -w` 使用），不装 Mod 时也可用 `team watch` |
 
 ## 常用命令
 
