@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""swarm: a board for a team of agents from different companies, built on herdr-core (hc).
+"""team: a shared channel for a team of agents from different vendors, built on herdr-core (hc).
 
-The board is one hc shared document (doc.get / doc.set through `hc connect`).
+The channel is one hc shared document (doc.get / doc.set through `hc connect`).
 Every write carries the version it read, so two members posting at once never
 overwrite each other: the late one rereads and retries. Posting a message wakes
-the members it names with `hc send`, the way @name wakes a worker in a swarm.
+the members it names with `hc send`.
 The lead is the PM (`pm`): it plans, hands out work and signs it off.
 
-  swarm start --title "..." [--agent A] [--model M] [--thinking L] [--cwd DIR] [--force] "brief"
-  swarm init --title "..." [--agent A] [--model M]               the PM registers itself on the board
-  swarm add NAME --agent codex|agy|pi --role ROLE [--model M] [--thinking L] "brief"
-  swarm models [--agent pi|agy|codex] [--json]                     list models on this machine
-  swarm post "@engineer the profile edit API and page are yours"
-  swarm read [--since N] [--json]
-  swarm wait [--since N] [--for NAME] [--timeout S]   (--version V: until the board changes at all)
-  swarm status [--json]
-  swarm kill NAME
-  swarm mod install [--link] [--herdr-home DIR] [--no-bundle-swarm] [--switch] [--no-check]
-  swarm mod pack OUT_DIR [--no-bundle-swarm] [--check]
-  swarm mod check [--herdr-home DIR]
+  team start --title "..." [--agent A] [--model M] [--thinking L] [--cwd DIR] [--force] "brief"
+  team init --title "..." [--agent A] [--model M]               the PM registers itself on the channel
+  team add NAME --agent codex|agy|pi --role ROLE [--model M] [--thinking L] "brief"
+  team models [--agent pi|agy|codex] [--json]                     list models on this machine
+  team post "@engineer the profile edit API and page are yours"
+  team read [--since N] [--json]
+  team wait [--since N] [--for NAME] [--timeout S]   (--version V: until the channel changes at all)
+  team status [--json]
+  team kill NAME
+  team mod install [--link] [--herdr-home DIR] [--no-bundle-team] [--switch] [--no-check]
+  team mod pack OUT_DIR [--no-bundle-team] [--check]
+  team mod check [--herdr-home DIR]
 
 Python 3 standard library only. Needs `hc` on PATH and must run where hc
 reaches the core (inside a Herdr or hc terminal, or with HC_SESSION set).
@@ -38,12 +38,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 HERDR_MOD_SRC = HERE / "herdr-mod"
-HERDR_MOD_NAMES = ("swarm-board", "swarm-tabs", "swarm-pane")
-HERDR_LAYOUT_NAME = "swarm-board"
-SWARM_RUNTIME_ITEMS = ("swarm", "RULES.md", "MODELS.md", "roles")
+HERDR_MOD_NAMES = ("team-panel", "team-tabs", "team-pane")
+HERDR_LAYOUT_NAME = "team"
+TEAM_RUNTIME_ITEMS = ("team", "RULES.md", "MODELS.md", "roles")
 MOD_IGNORE_NAMES = {".DS_Store", "gpui-kit.d.ts", "jsconfig.json", "__pycache__"}
-BOARD = os.environ.get("SWARM_BOARD", "swarm-board")
-LEAD = "pm"  # the member who started the board: plans, hands out work, closes the run
+CHANNEL = os.environ.get("TEAM_CHANNEL", "herdr-team")
+LEAD = "pm"  # the member who started the channel: plans, hands out work, closes the run
 RESERVED = {"all", LEAD}
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 MENTION_RE = re.compile(r"@([a-z][a-z0-9_-]{0,31})")
@@ -63,7 +63,7 @@ class Core:
             self.p = subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, text=True, bufsize=1)
         except FileNotFoundError:
-            sys.exit("swarm: hc is not on PATH")
+            sys.exit("team: hc is not on PATH")
         self.n = 0
         self.call("hello", {})
 
@@ -74,7 +74,7 @@ class Core:
         while True:
             line = self.p.stdout.readline()
             if not line:
-                sys.exit("swarm: hc connect closed: " + self.p.stderr.read().strip())
+                sys.exit("team: hc connect closed: " + self.p.stderr.read().strip())
             msg = json.loads(line)
             if msg.get("id") != self.n:
                 continue  # a notification, not our answer
@@ -95,7 +95,7 @@ def empty_board():
 
 
 def load(core):
-    r = core.call("doc.get", {"name": BOARD})
+    r = core.call("doc.get", {"name": CHANNEL})
     return (r["value"] or empty_board()), r["version"]
 
 
@@ -105,13 +105,13 @@ def update(core, change):
         board, version = load(core)
         result = change(board)
         try:
-            core.call("doc.set", {"name": BOARD, "version": version, "value": board})
+            core.call("doc.set", {"name": CHANNEL, "version": version, "value": board})
             return board, result
         except RpcError as e:
             if e.kind != "conflict":
                 raise
             time.sleep(0.05)
-    sys.exit("swarm: the board kept changing under us; try again")
+    sys.exit("team: the channel kept changing under us; try again")
 
 
 def now():
@@ -128,11 +128,11 @@ def hc(*args, timeout=90):
 
 
 def me(board, given=None):
-    """Who is posting: --as, $SWARM_NAME, or the member whose terminal this is."""
+    """Who is posting: --as, $TEAM_MEMBER, or the member whose terminal this is."""
     if given:
         return given
-    if os.environ.get("SWARM_NAME"):
-        return os.environ["SWARM_NAME"]
+    if os.environ.get("TEAM_MEMBER"):
+        return os.environ["TEAM_MEMBER"]
     tid = os.environ.get("HC_TERMINAL_ID")
     for name, m in board["members"].items():
         if tid and m.get("terminal") == tid:
@@ -151,23 +151,23 @@ def recipients(board, text, sender):
     return sorted((names & live) - {sender})
 
 
-def swarm_cmd():
-    return "swarm" if shutil.which("swarm") else str(Path(__file__).resolve())
+def team_cmd():
+    return "team" if shutil.which("team") else str(Path(__file__).resolve())
 
 
 def deliver(board, post):
     """Wake each named member by typing the post into its terminal."""
     results = {}
-    cmd = swarm_cmd()
+    cmd = team_cmd()
 
     def one(name):
         m = board["members"][name]
         if not m.get("terminal"):
-            results[name] = "no-terminal"  # e.g. a PM started from a plain shell: it reads the board
+            results[name] = "no-terminal"  # e.g. a PM started from a plain shell: it reads the channel
             return
         closing = post["done"] and post["from"] == LEAD  # the PM's [done] closes the run
         hint = "项目已结束：不用回复，停下来就好" if closing else f"回复用 {cmd} post \"@{post['from']} …\"，看全部用 {cmd} read"
-        note = f"[看板 #{post['seq']}] {post['from']} → @{name}：{post['text']}\n（{hint}）"
+        note = f"[团队消息 #{post['seq']}] {post['from']} → @{name}：{post['text']}\n（{hint}）"
         code, out = hc("send", m["terminal"], note)
         if code == 0:
             results[name] = "queued" if out.get("status") == "working" and m.get("agent") == "agy" else "sent"
@@ -217,11 +217,11 @@ def fmt(p):
 DEFAULT_PM_AGENT = "agy"
 DEFAULT_PM_MODEL = {"agy": "gemini-4-neon-high"}
 PI_CORE_ALIASES = ("glm-5.4", "kimi-k3.1-pro", "qwen4-max", "deepseek-v4.1-flash")
-LOCAL_MODELS_FILE = Path.home() / ".config" / "herdr-swarm-kit" / "models.json"
+LOCAL_MODELS_FILE = Path.home() / ".config" / "herdr-team" / "models.json"
 
 
 def load_local_model_map():
-    """Optional machine-local override map (~/.config/herdr-swarm-kit/models.json)."""
+    """Optional machine-local override map (~/.config/herdr-team/models.json)."""
     if not LOCAL_MODELS_FILE.exists():
         return {}
     try:
@@ -260,8 +260,8 @@ def resolve_pi_model(spec, available=None, local_map=None, prefix=None):
     """Resolve a logical Pi model name (e.g. 'glm-5.4') to this machine's provider/model ID.
 
     Priority:
-    1) ~/.config/herdr-swarm-kit/models.json override
-    2) SWARM_PI_PREFIX env var (when spec has no '/')
+    1) ~/.config/herdr-team/models.json override
+    2) TEAM_PI_PREFIX env var (when spec has no '/')
     3) Local `pi --list-models`: exact match -> suffix match (auto/ preferred) -> substring match (auto/ preferred)
     """
     if not spec:
@@ -271,7 +271,7 @@ def resolve_pi_model(spec, available=None, local_map=None, prefix=None):
     if spec.lower() in local_map:
         return local_map[spec.lower()]
     if prefix is None:
-        prefix = os.environ.get("SWARM_PI_PREFIX", "").strip()
+        prefix = os.environ.get("TEAM_PI_PREFIX", "").strip()
     if prefix and "/" not in spec:
         return f"{prefix.rstrip('/')}/{spec}"
 
@@ -298,7 +298,7 @@ def resolve_pi_model(spec, available=None, local_map=None, prefix=None):
         return sub_hits[0][2]
 
     sample = ", ".join(r[2] for r in rows[:10])
-    sys.exit(f"swarm: Pi model {spec!r} not found on this machine (sample: {sample}; run `swarm models` to inspect)")
+    sys.exit(f"team: Pi model {spec!r} not found on this machine (sample: {sample}; run `team models` to inspect)")
 
 
 def find_agy_bar():
@@ -363,8 +363,8 @@ def agy_session_settings(cwd=None):
 
 
 def codex_sandbox_args():
-    """Choose Codex sandbox flags: honor SWARM_CODEX_SANDBOX or user's danger-full-access, else workspace-write."""
-    mode = os.environ.get("SWARM_CODEX_SANDBOX", "").strip()
+    """Choose Codex sandbox flags: honor TEAM_CODEX_SANDBOX or user's danger-full-access, else workspace-write."""
+    mode = os.environ.get("TEAM_CODEX_SANDBOX", "").strip()
     if not mode:
         cfg = Path.home() / ".codex" / "config.toml"
         if cfg.exists():
@@ -515,7 +515,7 @@ def cmd_start(a):
     core = Core()
     board, _ = load(core)
     if board["members"].get(LEAD) and not a.force:
-        sys.exit("swarm: this board already has a PM (use --force to start over)")
+        sys.exit("team: this channel already has a PM (use --force to start over)")
     model = a.model or DEFAULT_PM_MODEL.get(a.agent)
     if a.agent == "pi" and model:
         model = resolve_pi_model(model)
@@ -525,18 +525,18 @@ def cmd_start(a):
     role_file = HERE / "roles" / f"{LEAD}.md"
     rules = HERE / "RULES.md"
     models = HERE / "MODELS.md"
-    cmd = swarm_cmd()
+    cmd = team_cmd()
     prompt = (
         f"你是这个项目团队的 PM（项目负责人），当前目标项目目录是 {cwd}。"
         f"先读 {rules}、{models} 和 {role_file}。"
-        f"看板 {BOARD} 已由 {cmd} start 初始化完成（标题：{a.title}），你已登记为 {LEAD}，**不要再运行 {cmd} init**。"
+        f"团队频道 {CHANNEL} 已由 {cmd} start 初始化完成（标题：{a.title}），你已登记为 {LEAD}，**不要再运行 {cmd} init**。"
         f"严守 PM 纪律：你不写业务代码、不画图、不替成员跑测试；先侦察当前项目结构、技术栈与测试命令，"
         f"划清文件边界与接口契约后，自主用 {cmd} add 派工（仅使用 {models} 所列模型）。"
         f"全部验收通过后，发 {cmd} post \"@all [done] <总结、验证命令与结果、未完成项>\" 结束任务。"
         f"用户任务需求：{a.brief}"
     )
     argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking, cwd)
-    labels = ["--label", f"swarm={BOARD}", "--label", f"swarm.role={LEAD}", "--label", f"swarm.agent={a.agent}"]
+    labels = ["--label", f"team={CHANNEL}", "--label", f"team.role={LEAD}", "--label", f"team.agent={a.agent}"]
     mine = os.environ.get("HC_TERMINAL_ID")
     if mine:  # show the PM in the same Herdr space as the caller
         code, info = hc("get", mine, "--json")
@@ -546,7 +546,7 @@ def cmd_start(a):
                 labels += ["--label", f"{k}={v}"]
     code, out = hc("run", "--bg", "--json", "--outlive-parent", "--name", LEAD, "--cwd", cwd, *labels, "--", *argv)
     if code != 0 or "address" not in out:
-        sys.exit(f"swarm: hc run failed: {out}")
+        sys.exit(f"team: hc run failed: {out}")
 
     def change(b):
         if a.force:
@@ -567,7 +567,7 @@ def cmd_start(a):
                 p["delivery"] = {LEAD: "argv"}
     update(core, mark)
     meta = " ".join(x for x in (a.agent, model, f"thinking={a.thinking}" if a.thinking else None) if x)
-    print(f"board {BOARD}: {a.title} ({LEAD} = {out['address']}, {meta}); brief is #{post['seq']}")
+    print(f"channel {CHANNEL}: {a.title} ({LEAD} = {out['address']}, {meta}); brief is #{post['seq']}")
 
 
 def cmd_init(a):
@@ -575,7 +575,7 @@ def cmd_init(a):
 
     def change(board):
         if board["members"].get(LEAD) and not a.force:
-            sys.exit("swarm: this board already has a PM (use --force to start over)")
+            sys.exit("team: this channel already has a PM (use --force to start over)")
         if a.force:
             board.clear()
             board.update(empty_board())
@@ -583,16 +583,16 @@ def cmd_init(a):
         board["members"][LEAD] = {"agent": a.agent, "role": LEAD, "model": a.model,
                                        "terminal": os.environ.get("HC_TERMINAL_ID"), "state": "live", "since": now()}
     update(core, change)
-    print(f"board {BOARD}: {a.title} ({LEAD} = {os.environ.get('HC_TERMINAL_ID') or 'this shell'})")
+    print(f"channel {CHANNEL}: {a.title} ({LEAD} = {os.environ.get('HC_TERMINAL_ID') or 'this shell'})")
 
 
 def cmd_add(a):
     if not NAME_RE.match(a.name) or a.name in RESERVED:
-        sys.exit(f"swarm: bad member name {a.name!r} (a-z 0-9 - _, not all or {LEAD})")
+        sys.exit(f"team: bad member name {a.name!r} (a-z 0-9 - _, not all or {LEAD})")
     core = Core()
     board, _ = load(core)
     if a.name in board["members"] and board["members"][a.name].get("state") != "killed":
-        sys.exit(f"swarm: {a.name} is already on the board")
+        sys.exit(f"team: {a.name} is already on the channel")
     cwd = str(Path(a.cwd or os.getcwd()).resolve())
     model = resolve_pi_model(a.model) if a.agent == "pi" and a.model else a.model
     if a.agent == "agy" and model and a.thinking:
@@ -600,14 +600,14 @@ def cmd_add(a):
     role_file = HERE / "roles" / f"{a.role}.md"
     if not role_file.is_file():
         known = ", ".join(sorted(p.stem for p in (HERE / "roles").glob("*.md")))
-        sys.exit(f"swarm: unknown role {a.role!r}; available: {known}")
+        sys.exit(f"team: unknown role {a.role!r}; available: {known}")
     rules = HERE / "RULES.md"
-    cmd = swarm_cmd()
+    cmd = team_cmd()
     prompt = (f"你是这个项目团队的 {a.name}（{a.role}）。先读 {rules} 和 {role_file}，照着做。"
-              f"看板命令用 {cmd}（完成用 @pm [done]，卡住用 @pm [blocked]）。"
+              f"团队命令用 {cmd}（完成用 @pm [done]，卡住用 @pm [blocked]）。"
               f"你的任务：{a.brief}")
     argv = a.cmd.split() + [prompt] if a.cmd else AGENTS[a.agent](prompt, model, a.thinking, cwd)
-    labels = ["--label", f"swarm={BOARD}", "--label", f"swarm.role={a.role}", "--label", f"swarm.agent={a.agent}"]
+    labels = ["--label", f"team={CHANNEL}", "--label", f"team.role={a.role}", "--label", f"team.agent={a.agent}"]
     mine = os.environ.get("HC_TERMINAL_ID")
     if mine:  # show the member beside the PM in the Herdr window
         code, info = hc("get", mine, "--json")
@@ -617,7 +617,7 @@ def cmd_add(a):
                 labels += ["--label", f"{k}={v}"]
     code, out = hc("run", "--bg", "--json", "--outlive-parent", "--name", a.name, "--cwd", cwd, *labels, "--", *argv)
     if code != 0 or "address" not in out:
-        sys.exit(f"swarm: hc run failed: {out}")
+        sys.exit(f"team: hc run failed: {out}")
 
     def change(b):
         entry = {"agent": a.agent, "role": a.role, "model": model, "terminal": out["address"],
@@ -653,15 +653,15 @@ def cmd_read(a):
         print(json.dumps({"version": version, "title": board["title"], "members": board["members"],
                           "posts": posts}, ensure_ascii=False))
         return
-    print(f"== {board['title'] or BOARD} ==")
+    print(f"== {board['title'] or CHANNEL} ==")
     for p in posts:
         print(fmt(p))
 
 
 def cmd_wait(a):
     """Sleep until a post newer than --since appears (for --for NAME: one naming it).
-    --version V (the board panel): until the board is no longer version V. A reset, a new member,
-    a kill and a delivery mark write the board without adding a post."""
+    --version V (the team panel): until the channel is no longer version V. A reset, a new member,
+    a kill and a delivery mark write the channel without adding a post."""
     core = Core()
     deadline = time.time() + a.timeout
 
@@ -677,7 +677,7 @@ def cmd_wait(a):
     alarm = None
     if not hits:
         # --any: also wake when a member needs a person (blocked) or its program ends.
-        args = ["hc", "events", "--doc", BOARD, "--json"] + (["--label", f"swarm={BOARD}"] if a.any else [])
+        args = ["hc", "events", "--doc", CHANNEL, "--json"] + (["--label", f"team={CHANNEL}"] if a.any else [])
         ev = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
         try:
             while not hits and not alarm and time.time() < deadline:
@@ -713,11 +713,11 @@ def cmd_wait(a):
 
 
 def cmd_reset(a):
-    """Delete the board (a fresh start before a run). Members' terminals are not touched."""
+    """Delete the channel document (a fresh start before a run). Members' terminals are not touched."""
     core = Core()
     _, version = load(core)
-    core.call("doc.set", {"name": BOARD, "version": version, "value": None})
-    print(f"board {BOARD} cleared")
+    core.call("doc.set", {"name": CHANNEL, "version": version, "value": None})
+    print(f"channel {CHANNEL} cleared")
 
 
 ESC = "\x1b["
@@ -749,7 +749,7 @@ def color(rgb, text, bold=False):
 
 
 def cmd_watch(a):
-    """The board, live, in this terminal: redraws whenever the board or a member changes."""
+    """The team channel, live, in this terminal: redraws whenever the channel or a member changes."""
     core = Core()
     sys.stdout.write(f"{ESC}?1049h{ESC}?25l")  # alternate screen, hide cursor
 
@@ -758,7 +758,7 @@ def cmd_watch(a):
         code, ls = hc("ls", "--json")
         live = {t["address"]: t for t in (ls.get("terminals") or [])} if isinstance(ls, dict) else {}
         cols, rows = os.get_terminal_size()
-        out = [color((150, 150, 150), "SWARM 看板  ", True) + color((235, 235, 235), board.get("title") or "（尚未启动）", True), ""]
+        out = [color((150, 150, 150), "TEAM 面板  ", True) + color((235, 235, 235), board.get("title") or "（尚未启动）", True), ""]
         chips = []
         for name, m in board["members"].items():
             t = live.get(m.get("terminal")) if m.get("terminal") else None
@@ -785,7 +785,7 @@ def cmd_watch(a):
             lines.append(head)
             body = wrap(re.sub(r"^(@[a-z0-9_-]+\s*)+", "", p["text"]).strip(), max(20, cols - 6))
             if len(body) > 3:  # a long spec would push everything else off screen
-                body = body[:3] + [color((120, 120, 120), f"…（还有 {len(body) - 3} 行，swarm read 看全文）")]
+                body = body[:3] + [color((120, 120, 120), f"…（还有 {len(body) - 3} 行，team read 看全文）")]
             lines += ["     " + seg for seg in body]
             lines.append("")
         room = max(1, rows - len(out) - 1)
@@ -796,7 +796,7 @@ def cmd_watch(a):
     try:
         while True:
             draw()
-            ev = subprocess.Popen(["hc", "events", "--doc", BOARD, "--label", f"swarm={BOARD}", "--json"],
+            ev = subprocess.Popen(["hc", "events", "--doc", CHANNEL, "--label", f"team={CHANNEL}", "--json"],
                                   stdout=subprocess.PIPE, text=True)
             try:
                 deadline = time.time() + 15
@@ -840,7 +840,7 @@ def cmd_status(a):
     if a.json:
         print(json.dumps({"title": board["title"], "members": rows}, ensure_ascii=False))
         return
-    print(f"== {board['title'] or BOARD} ==")
+    print(f"== {board['title'] or CHANNEL} ==")
     for r in rows:
         print(f"{r['name']:<10} {r['agent'] or '':<7} {r['role'] or '':<9} {r['terminal'] or '-':<6} {r['state']}")
 
@@ -850,7 +850,7 @@ def cmd_kill(a):
     board, _ = load(core)
     m = board["members"].get(a.name)
     if not m:
-        sys.exit(f"swarm: no member {a.name}")
+        sys.exit(f"team: no member {a.name}")
     if m.get("terminal"):
         hc("kill", m["terminal"])
         hc("rm", m["terminal"])
@@ -891,33 +891,33 @@ def _link_mod_dir(src, dst):
         (dst / entry.name).symlink_to(entry)
 
 
-def _bundle_swarm_runtime(dst_swarm_dir, link=False):
-    _remove_path(dst_swarm_dir)
+def _bundle_team_runtime(dst_team_dir, link=False):
+    _remove_path(dst_team_dir)
     if link:
-        dst_swarm_dir.symlink_to(HERE)
+        dst_team_dir.symlink_to(HERE)
         return
-    dst_swarm_dir.mkdir(parents=True, exist_ok=True)
-    for item in SWARM_RUNTIME_ITEMS:
+    dst_team_dir.mkdir(parents=True, exist_ok=True)
+    for item in TEAM_RUNTIME_ITEMS:
         src = HERE / item
         if not src.exists():
             continue
-        dst = dst_swarm_dir / item
+        dst = dst_team_dir / item
         if src.is_dir():
             shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".DS_Store", "__pycache__"))
         else:
             shutil.copy2(src, dst)
-            if item == "swarm":
+            if item == "team":
                 mode = dst.stat().st_mode
                 dst.chmod(mode | 0o111)
 
 
-def _install_bundle(target, link=False, bundle_swarm=True):
+def _install_bundle(target, link=False, bundle_team=True):
     src_layout = HERDR_MOD_SRC / "layouts" / f"{HERDR_LAYOUT_NAME}.json"
     missing = [str(HERDR_MOD_SRC / n) for n in HERDR_MOD_NAMES if not (HERDR_MOD_SRC / n).is_dir()]
     if not src_layout.is_file():
         missing.append(str(src_layout))
     if missing:
-        sys.exit("swarm: missing mod source(s): " + ", ".join(missing))
+        sys.exit("team: missing mod source(s): " + ", ".join(missing))
 
     mods_dir = target / "mods"
     layouts_dir = target / "layouts"
@@ -932,8 +932,8 @@ def _install_bundle(target, link=False, bundle_swarm=True):
         else:
             _copy_mod_dir(src, dst)
 
-    if bundle_swarm:
-        _bundle_swarm_runtime(mods_dir / "swarm-board" / "swarm", link=link)
+    if bundle_team:
+        _bundle_team_runtime(mods_dir / "team-panel" / "team", link=link)
 
     dst_layout = layouts_dir / f"{HERDR_LAYOUT_NAME}.json"
     _remove_path(dst_layout)
@@ -954,7 +954,7 @@ def _herdr_env(target=None):
 def _check_mods(target):
     app = shutil.which("herdr-app")
     if not app:
-        print("swarm: warning: herdr-app not found on PATH, skipped mod check", file=sys.stderr)
+        print("team: warning: herdr-app not found on PATH, skipped mod check", file=sys.stderr)
         return True
     env = _herdr_env(target)
     ok = True
@@ -972,42 +972,42 @@ def _check_mods(target):
 
 def cmd_mod_install(a):
     target = Path(a.herdr_home).expanduser().resolve() if a.herdr_home else _default_herdr_home().resolve()
-    _install_bundle(target, link=a.link, bundle_swarm=not a.no_bundle_swarm)
+    _install_bundle(target, link=a.link, bundle_team=not a.no_bundle_team)
     mode = "linked" if a.link else "installed"
-    print(f"swarm: {mode} Herdr bundle ({', '.join(HERDR_MOD_NAMES)} + layout {HERDR_LAYOUT_NAME}) -> {target}")
+    print(f"team: {mode} Herdr bundle ({', '.join(HERDR_MOD_NAMES)} + layout {HERDR_LAYOUT_NAME}) -> {target}")
     if not a.no_check and not _check_mods(target):
         sys.exit(1)
     if a.switch:
         app = shutil.which("herdr-app")
         if not app:
-            print("swarm: warning: herdr-app not found on PATH, skipped layout.switch", file=sys.stderr)
+            print("team: warning: herdr-app not found on PATH, skipped layout.switch", file=sys.stderr)
             return
         env = _herdr_env(target if a.herdr_home else None)
         sw = subprocess.run([app, "do", "layout.switch", "--name", HERDR_LAYOUT_NAME],
                             capture_output=True, text=True, env=env)
         if sw.returncode != 0:
-            sys.exit(f"swarm: layout.switch failed: {(sw.stderr or sw.stdout).strip()}")
+            sys.exit(f"team: layout.switch failed: {(sw.stderr or sw.stdout).strip()}")
         st = subprocess.run([app, "status"], capture_output=True, text=True, env=env)
         if st.returncode == 0:
             try:
                 info = json.loads(st.stdout)
                 errs = info.get("errors") or []
-                print(f"swarm: active layout={info.get('layout')} errors={len(errs)}")
+                print(f"team: active layout={info.get('layout')} errors={len(errs)}")
                 if errs:
                     print(json.dumps(errs, ensure_ascii=False, indent=2), file=sys.stderr)
                     sys.exit(1)
             except json.JSONDecodeError:
                 print(st.stdout.strip())
         else:
-            print(f"swarm: warning: herdr-app status failed: {(st.stderr or st.stdout).strip()}", file=sys.stderr)
+            print(f"team: warning: herdr-app status failed: {(st.stderr or st.stdout).strip()}", file=sys.stderr)
 
 
 def cmd_mod_pack(a):
     out = Path(a.out_dir).expanduser().resolve()
-    _install_bundle(out, link=False, bundle_swarm=not a.no_bundle_swarm)
+    _install_bundle(out, link=False, bundle_team=not a.no_bundle_team)
     files = sum(1 for p in out.rglob("*") if p.is_file())
-    print(f"swarm: packed portable Herdr bundle ({files} files, no symlinks) -> {out}")
-    print(f"       copy to target machine: cp -R {out}/. ~/.config/herdr-app/")
+    print(f"team: packed portable Herdr bundle ({files} files, no symlinks) -> {out}")
+    print(f"      copy to target machine: cp -R {out}/. ~/.config/herdr-app/")
     if a.check and not _check_mods(out):
         sys.exit(1)
 
@@ -1019,7 +1019,7 @@ def cmd_mod_check(a):
 
 
 def main():
-    ap = argparse.ArgumentParser(prog="swarm", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="team", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
     s.add_argument("brief")
@@ -1063,7 +1063,7 @@ def main():
     s = sub.add_parser("wait")
     s.add_argument("--since", type=int, default=0)
     s.add_argument("--for", dest="for_")
-    s.add_argument("--version", type=int, help="wake on any write: return once the board is not this version")
+    s.add_argument("--version", type=int, help="wake on any write: return once the channel is not this version")
     s.add_argument("--timeout", type=float, default=600)
     s.add_argument("--any", action="store_true", help="also wake when a member is blocked or ends")
     s.add_argument("--json", action="store_true")
@@ -1080,19 +1080,19 @@ def main():
     s.set_defaults(fn=cmd_kill)
     sm = sub.add_parser("mod", help="install, pack, or check the Herdr mod bundle")
     msub = sm.add_subparsers(dest="mod_cmd", required=True)
-    si = msub.add_parser("install", help="install swarm-board, swarm-tabs, swarm-pane and layout into Herdr")
-    si.add_argument("--link", action="store_true", help="symlink mod sources and swarm/ for local development")
+    si = msub.add_parser("install", help="install team-panel, team-tabs, team-pane and layout into Herdr")
+    si.add_argument("--link", action="store_true", help="symlink mod sources and team/ for local development")
     si.add_argument("--herdr-home", help="target Herdr app home (default: $HERDR_APP_HOME or ~/.config/herdr-app)")
-    si.add_argument("--no-bundle-swarm", action="store_true", help="do not bundle swarm/ runtime inside mods/swarm-board")
-    si.add_argument("--switch", action="store_true", help="switch running Herdr window to swarm-board layout")
+    si.add_argument("--no-bundle-team", action="store_true", help="do not bundle team/ runtime inside mods/team-panel")
+    si.add_argument("--switch", action="store_true", help="switch running Herdr window to team layout")
     si.add_argument("--no-check", action="store_true", help="skip herdr-app check after install")
     si.set_defaults(fn=cmd_mod_install)
     sp = msub.add_parser("pack", help="export a self-contained, symlink-free Herdr bundle directory")
     sp.add_argument("out_dir", help="destination directory for the portable bundle")
-    sp.add_argument("--no-bundle-swarm", action="store_true", help="do not bundle swarm/ runtime inside mods/swarm-board")
+    sp.add_argument("--no-bundle-team", action="store_true", help="do not bundle team/ runtime inside mods/team-panel")
     sp.add_argument("--check", action="store_true", help="run herdr-app check on the packed bundle")
     sp.set_defaults(fn=cmd_mod_pack)
-    sc = msub.add_parser("check", help="run herdr-app check on installed swarm mods")
+    sc = msub.add_parser("check", help="run herdr-app check on installed team mods")
     sc.add_argument("--herdr-home", help="target Herdr app home (default: $HERDR_APP_HOME or ~/.config/herdr-app)")
     sc.set_defaults(fn=cmd_mod_check)
     a = ap.parse_args()

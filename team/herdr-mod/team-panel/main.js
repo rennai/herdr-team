@@ -1,10 +1,10 @@
-// Swarm board: the cross-company swarm, live, in Herdr's right-hand panel.
-// Laid out after Antigravity's swarm view (title and Live; overview, board, members and a
-// tree relationship graph with a replay bar): rounded-rectangle member cards arranged in a
+// Team panel: the multi-agent development team, live, in Herdr's right-hand panel.
+// Layout: title and Live; overview, messages, members and a
+// tree relationship graph with a replay bar: rounded-rectangle member cards arranged in a
 // tree under the PM, animated connection ports with breathing/ripple rings, smooth curved
 // connector lines, and comet-trail flight animations whenever members send messages.
-// The board is an hc shared document; the panel reads it through the `swarm` tool and
-// sleeps in `swarm wait` until somebody posts, so it costs nothing while quiet.
+// The channel is an hc shared document; the panel reads it through the `team` tool and
+// sleeps in `team wait` until somebody posts, so it costs nothing while quiet.
 
 import { View, div, image, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, Slider, SliderTrack, SliderIndicator, SliderThumb, SliderState } from "gpui-base";
@@ -284,13 +284,13 @@ function progress(members, posts) {
   return p;
 }
 
-export default class SwarmBoard extends View {
+export default class TeamPanel extends View {
   init(given, cx) {
     const props = { ...(hostProps() ?? {}), ...(given ?? {}) };
-    const bundled = `${appHome()}/mods/swarm-board/swarm/swarm`;
-    this.swarmCandidates = [...new Set([props.swarm, bundled, "swarm"].filter(Boolean))];
-    this.swarm = this.swarmCandidates[0];
-    this.swarmResolved = false;
+    const bundled = `${appHome()}/mods/team-panel/team/team`;
+    this.teamCandidates = [...new Set([props.team, bundled, "team"].filter(Boolean))];
+    this.team = this.teamCandidates[0];
+    this.teamResolved = false;
     this.board = null;
     this.error = null;
     this.tab = props.tab ?? "graph";
@@ -333,7 +333,7 @@ export default class SwarmBoard extends View {
         if (this.error) { await cx.sleep(5000); continue; }
         try {
           // Any write, not only a new post: a reset, a member joining or leaving, a delivery mark.
-          await exec(this.swarm, ["wait", "--version", String(version), "--timeout", "290"], { timeout: 300000 });
+          await exec(this.team, ["wait", "--version", String(version), "--timeout", "290"], { timeout: 300000 });
         } catch {
           await cx.sleep(3000);
         }
@@ -385,24 +385,24 @@ export default class SwarmBoard extends View {
   }
 
   async readBoard() {
-    if (this.swarmResolved) {
+    if (this.teamResolved) {
       try {
-        return await exec(this.swarm, ["read", "--json"], { timeout: 30000 });
+        return await exec(this.team, ["read", "--json"], { timeout: 30000 });
       } catch {
-        this.swarmResolved = false;
+        this.teamResolved = false;
       }
     }
-    for (const cmd of this.swarmCandidates) {
+    for (const cmd of this.teamCandidates) {
       try {
         const r = await exec(cmd, ["read", "--json"], { timeout: 30000 });
-        this.swarm = cmd;
-        this.swarmResolved = true;
+        this.team = cmd;
+        this.teamResolved = true;
         return r;
       } catch {
         // Try next candidate when executable cannot be spawned.
       }
     }
-    throw new Error(`未找到 swarm 命令（已尝试 ${this.swarmCandidates.join("、")}）。请运行 swarm mod install 或将 swarm 加入 PATH。`);
+    throw new Error(`未找到 team 命令（已尝试 ${this.teamCandidates.join("、")}）。请运行 team mod install 或将 team 加入 PATH。`);
   }
 
   syncSlider(n) {
@@ -488,13 +488,13 @@ export default class SwarmBoard extends View {
     const count = Object.keys(members).length;
     return v_flex().px(18).pt(14).pb(6).gap(6)
       .child(h_flex().gap(8).items_center()
-        .child(div().text_size(11.5).font_semibold().text_color(t.dim).child("SWARM"))
+        .child(div().text_size(11.5).font_semibold().text_color(t.dim).child("TEAM"))
         .when(vendors.length > 0, (el) => el.child(h_flex().gap(3).items_center().children(vendors.map((a) => this.icon(a, 14)))))
         .when(count > 0, (el) => el.child(div().text_size(11.5).text_color(t.dim)
           .child(vendors.length > 1 ? `${vendors.length} 家 · ${count} 位成员` : `${count} 位成员`)))
         .child(div().flex_1())
         .child(this.liveBadge(t, "live-head")))
-      .child(div().text_size(15.5).font_semibold().line_height("22px").text_color(t.foreground).child(b?.title || "Swarm"));
+      .child(div().text_size(15.5).font_semibold().line_height("22px").text_color(t.foreground).child(b?.title || "Team"));
   }
 
   tabs(t, nPosts, nMembers) {
@@ -508,7 +508,7 @@ export default class SwarmBoard extends View {
     };
     return h_flex().gap(20).px(18).pt(4).border_b(1).border_color(t.border)
       .child(tab("overview", "总览"))
-      .child(tab("board", "看板", nPosts))
+      .child(tab("messages", "消息", nPosts))
       .child(tab("members", "成员", nMembers))
       .child(tab("graph", "关系"));
   }
@@ -1065,7 +1065,7 @@ export default class SwarmBoard extends View {
       .tooltip(tip).accessibility_label(tip)
       .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick))
       .when(!enabled, (el) => el.opacity(0.35))
-      .child(svg(`mods/swarm-board/${iconName}.svg`).size(15).flex_none());
+      .child(svg(`mods/team-panel/${iconName}.svg`).size(15).flex_none());
     const s = this.slider;
     const slider = s ? Slider.new(s).w_full().child(
       SliderTrack.new(s).flex().items_center().h(20).w_full().px(6).cursor_pointer().child(
@@ -1130,7 +1130,7 @@ export default class SwarmBoard extends View {
       .child(div().text_size(13).line_height("20px").text_color(t.foreground).child(text.slice(0, 420) + (text.length > 420 ? "…" : "")));
   }
 
-  boardTab(t, b, posts, dark) {
+  messagesTab(t, b, posts, dark) {
     const members = b?.members ?? {};
     if (!posts.length) return div().p(20).text_size(13).text_color(t.dim).child("PM 启动后，消息会出现在这里。");
     return v_flex().id("posts").flex_1().min_h(0).p(16).gap(10).overflow_y_scrollbar()
@@ -1210,12 +1210,12 @@ export default class SwarmBoard extends View {
     const banner = this.waiting(t, members, live, dark);
     this.banner = !!banner;
     let body;
-    if (this.error) body = div().p(20).text_size(13).text_color(AMBER).child(`读取看板失败：${this.error}`);
-    else if (this.tab === "board") body = this.boardTab(t, b, posts, dark);
+    if (this.error) body = div().p(20).text_size(13).text_color(AMBER).child(`读取团队消息失败：${this.error}`);
+    else if (this.tab === "messages") body = this.messagesTab(t, b, posts, dark);
     else if (this.tab === "members") body = this.membersTab(t, b, posts, live, dark);
     else if (this.tab === "overview") body = this.overviewTab(t, b, posts, dark);
     else body = this.graph(t, b, posts, live, dark);
-    return v_flex().id("swarm-root").size_full().bg(t.surface ?? t.background)
+    return v_flex().id("team-root").size_full().bg(t.surface ?? t.background)
       .on_size_change((size, cx) => { if (Math.abs(size.width - this.width) > 1) { this.width = size.width; cx.notify(); } })
       .child(this.header(t, b))
       .child(this.tabs(t, all.length, Object.keys(members).length))

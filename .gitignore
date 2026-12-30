@@ -1,9 +1,9 @@
 node_modules/
 .DS_Store
 # written by `herdr-app check` / `herdr-app types` (Herdr's own API typings)
-swarm/herdr-mod/swarm-board/gpui-kit.d.ts
-swarm/herdr-mod/swarm-board/jsconfig.json
-swarm/herdr-mod/swarm-tabs/gpui-kit.d.ts
-swarm/herdr-mod/swarm-tabs/jsconfig.json
-swarm/herdr-mod/swarm-pane/gpui-kit.d.ts
-swarm/herdr-mod/swarm-pane/jsconfig.json
+team/herdr-mod/team-panel/gpui-kit.d.ts
+team/herdr-mod/team-panel/jsconfig.json
+team/herdr-mod/team-tabs/gpui-kit.d.ts
+team/herdr-mod/team-tabs/jsconfig.json
+team/herdr-mod/team-pane/gpui-kit.d.ts
+team/herdr-mod/team-pane/jsconfig.json

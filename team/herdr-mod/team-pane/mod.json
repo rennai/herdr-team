@@ -1,6 +1,6 @@
 {
   "place": "none",
-  "title": "Swarm pane header",
+  "title": "Team pane header",
   "cloned_from": {
     "name": "sheet-pane",
     "version": "0.1.21"

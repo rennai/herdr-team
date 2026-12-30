@@ -22,9 +22,9 @@
 - 字段、示例数据、文案和状态清单。
 - 待 PM 决策的问题，以及与现有 SPEC 的差异。
 
-## 看板汇报
+## 团队汇报
 
-- 启动后先执行 `swarm read` 了解背景与接口约定。
-- 完成后发：`swarm post "@pm [done] <交付摘要、产出路径与检查结果>"`（需要下游衔接时同时 `@senior` 或 `@engineer`）。
-- 返工时引用原消息编号（如 `#12`）；遇阻塞发 `swarm post "@pm [blocked] <原因与所需决定>"`。
-- 发完即停，禁止 `sleep`、轮询或自行 `swarm wait`；收到 PM 结束 `[done]` 后不再回复。
+- 启动后先执行 `team read` 了解背景与接口约定。
+- 完成后发：`team post "@pm [done] <交付摘要、产出路径与检查结果>"`（需要下游衔接时同时 `@senior` 或 `@engineer`）。
+- 返工时引用原消息编号（如 `#12`）；遇阻塞发 `team post "@pm [blocked] <原因与所需决定>"`。
+- 发完即停，禁止 `sleep`、轮询或自行 `team wait`；收到 PM 结束 `[done]` 后不再回复。

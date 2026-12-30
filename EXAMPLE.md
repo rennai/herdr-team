@@ -29,7 +29,7 @@
 
 ## 建议分工
 
-- 由 **PM**（默认由 `swarm start` 拉起 `agy` + `gemini-4-neon-high`）根据任务规模、模块耦合度与风险自主决定启动几个成员、分配哪些角色和模型（参考 `swarm/MODELS.md`），用户无需干预成员名单。
+- 由 **PM**（默认由 `team start` 拉起 `agy` + `gemini-4-neon-high`）根据任务规模、模块耦合度与风险自主决定启动几个成员、分配哪些角色和模型（参考 `team/MODELS.md`），用户无需干预成员名单。
 - 常见组合参考：
   - `engineer`（`pi` + `glm-5.4` / `qwen4-max` / `deepseek-v4.1-flash`）负责资料页、接口或服务逻辑与单元测试，启动前先对齐接口契约与文件边界。
   - 若涉及高风险权限或跨模块改造，可由 `senior`（`agy` + `gemini-4-neon-high`，常规核心可用 `pi` + `kimi-k3.1-pro`；极端疑难再按需兜底 `codex`）牵头或把关。

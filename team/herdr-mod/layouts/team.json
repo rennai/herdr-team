@@ -1,6 +1,6 @@
 {
  "id": "root",
- "title": "Swarm Board",
+ "title": "Team",
  "cloned_from": {
   "name": "main",
   "version": "0.1.21"
@@ -302,7 +302,7 @@
      "id": "tabs",
      "type": "block",
      "content": {
-      "mod": "swarm-tabs"
+      "mod": "team-tabs"
      },
      "size": {
       "px": 46
@@ -334,7 +334,7 @@
           "pane": {
            "header": {
             "content": {
-             "mod": "swarm-pane"
+             "mod": "team-pane"
             },
             "height": 32,
             "program_background": true
@@ -385,14 +385,14 @@
              }
             },
             {
-             "id": "swarm-board",
+             "id": "team-panel",
              "type": "block",
              "content": {
-              "mod": "swarm-board"
+              "mod": "team-panel"
              }
             }
            ],
-           "active": "swarm-board"
+           "active": "team-panel"
           }
          ],
          "size": {
@@ -454,5 +454,5 @@
   12,
   16
  ],
- "preview": "mods/swarm-tabs/preview.svg"
+ "preview": "mods/team-tabs/preview.svg"
 }
